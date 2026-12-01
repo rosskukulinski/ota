@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022"],
+    "types": ["node", "@cloudflare/workers-types"],
+    "rootDir": ".",
+    "outDir": "dist-test"
+  },
+  "include": ["src/**/*.ts", "test/**/*.ts"]
+}

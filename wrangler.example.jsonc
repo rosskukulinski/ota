@@ -1,0 +1,20 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "ota",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-09-21",
+  "workers_dev": false,
+  // Replace with your own domain (Cloudflare Custom Domain automatically provisions HTTPS):
+  "routes": [
+    { "pattern": "ota.example.com", "custom_domain": true }
+  ],
+  "r2_buckets": [
+    { "binding": "APP_BUILDS", "bucket_name": "ota-app-builds" }
+  ],
+  "vars": {
+    // Optional: number of recent builds to keep per app (default: 5)
+    "KEEP_BUILDS": "5",
+    // Optional: customize the heading on the index page (default: "OTA Builds")
+    "SITE_TITLE": "OTA Builds"
+  }
+}

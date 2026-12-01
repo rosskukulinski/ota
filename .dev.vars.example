@@ -1,0 +1,13 @@
+# Copy to .dev.vars for local development (`npm run dev`). Never commit .dev.vars.
+
+# Required: Bearer token accepted by the publish API (`ota publish`).
+# Generate a strong token with: openssl rand -hex 32
+OTA_PUBLISH_TOKEN=dev-publish-token-change-me
+
+# Optional: Require a password to view the web install pages (/, /<app>).
+# Leave blank or omit for no web password gate.
+# OTA_PASSWORD=
+
+# Optional: Dedicated secret for HMAC-signing manifest.plist / app.ipa URLs and session cookies.
+# If omitted, signing keys are derived from OTA_PUBLISH_TOKEN and OTA_PASSWORD.
+# OTA_SIGNING_SECRET=
