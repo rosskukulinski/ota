@@ -10,7 +10,11 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import type { BuildInfo } from '../shared/types.js';
+import {
+  ALLOWED_EXPORT_METHODS,
+  type BuildInfo,
+  isValidExportMethod,
+} from '../shared/types.js';
 
 export interface XcodeTarget {
   kind: 'workspace' | 'project';
@@ -27,19 +31,27 @@ export interface BuildIpaOptions {
   team: string;
   buildNumber?: string;
   quiet?: boolean;
+  logToStderr?: boolean;
 }
 
 function run(
   command: string,
   args: string[],
-  { capture = false, cwd = process.cwd(), allowFailure = false } = {},
+  { capture = false, cwd = process.cwd(), allowFailure = false, logToStderr = false } = {},
 ): { ok: boolean; stdout: string } {
   const result = spawnSync(command, args, {
     cwd,
     encoding: 'utf8',
     maxBuffer: 32 * 1024 * 1024,
-    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    stdio: capture
+      ? ['ignore', 'pipe', 'pipe']
+      : logToStderr
+        ? ['ignore', 'pipe', 'inherit']
+        : 'inherit',
   });
+  if (!capture && logToStderr && result.stdout) {
+    process.stderr.write(result.stdout);
+  }
   if (result.error) {
     if (allowFailure) return { ok: false, stdout: '' };
     throw new Error(`${command} could not be run: ${result.error.message}`);
@@ -52,7 +64,14 @@ function run(
   return { ok: true, stdout: result.stdout ?? '' };
 }
 
+export function escapeUnzipPattern(entry: string): string {
+  return entry.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`);
+}
+
 export function detectXcodeTarget(cwd: string, workspace?: string, project?: string): XcodeTarget {
+  if (workspace && project) {
+    throw new Error('Pass either --workspace or --project, not both.');
+  }
   if (workspace) {
     const abs = resolve(cwd, workspace);
     if (!existsSync(abs)) throw new Error(`Workspace not found: ${abs}`);
@@ -73,20 +92,53 @@ export function detectXcodeTarget(cwd: string, workspace?: string, project?: str
     if (workspaces.length === 1) {
       return { kind: 'workspace', path: join(dir, workspaces[0]) };
     }
+    if (workspaces.length > 1) {
+      throw new Error(
+        `Multiple Xcode workspaces found (${workspaces.join(', ')}). Pass --workspace or --project.`,
+      );
+    }
     const projects = entries
       .filter((e) => e.endsWith('.xcodeproj') && !e.startsWith('.'))
       .sort();
     if (projects.length === 1) {
       return { kind: 'project', path: join(dir, projects[0]) };
     }
-    if (workspaces.length > 1 || projects.length > 1) {
-      const found = [...workspaces, ...projects].join(', ');
-      throw new Error(`Multiple Xcode projects/workspaces found (${found}). Pass --project or --workspace.`);
+    if (projects.length > 1) {
+      throw new Error(
+        `Multiple Xcode projects found (${projects.join(', ')}). Pass --project.`,
+      );
     }
   }
 
   throw new Error(
     'No .xcworkspace or .xcodeproj found in the current directory (or ./ios). Pass --project, --workspace, or --ipa.',
+  );
+}
+
+export function extractJsonObject(raw: string): unknown {
+  const start = raw.indexOf('{');
+  const end = raw.lastIndexOf('}');
+  if (start === -1 || end === -1 || end < start) {
+    throw new Error('No JSON object found in output.');
+  }
+  return JSON.parse(raw.slice(start, end + 1));
+}
+
+export function selectSchemeFromList(schemes: string[], targetPath: string): string {
+  const candidates = schemes.filter(
+    (s) => !s.startsWith('Pods-') && !s.endsWith('Tests') && !s.endsWith('UITests'),
+  );
+  if (candidates.length === 1) return candidates[0];
+
+  const baseName = basename(targetPath).replace(/\.(xcworkspace|xcodeproj)$/, '');
+  const exact = candidates.find((s) => s.toLowerCase() === baseName.toLowerCase());
+  if (exact) return exact;
+
+  if (candidates.length === 0) {
+    throw new Error(`No buildable schemes found in ${basename(targetPath)}. Pass --scheme explicitly.`);
+  }
+  throw new Error(
+    `Multiple schemes found (${candidates.join(', ')}). Pass --scheme or save it in ota.json.`,
   );
 }
 
@@ -99,7 +151,7 @@ export function detectScheme(target: XcodeTarget, cwd: string): string {
 
   let schemes: string[] = [];
   try {
-    const parsed = JSON.parse(stdout) as {
+    const parsed = extractJsonObject(stdout) as {
       workspace?: { schemes?: string[] };
       project?: { schemes?: string[] };
     };
@@ -108,21 +160,7 @@ export function detectScheme(target: XcodeTarget, cwd: string): string {
     throw new Error('Could not parse output of xcodebuild -list -json. Pass --scheme explicitly.');
   }
 
-  const candidates = schemes.filter(
-    (s) => !s.startsWith('Pods-') && !s.endsWith('Tests') && !s.endsWith('UITests'),
-  );
-  if (candidates.length === 1) return candidates[0];
-
-  const baseName = basename(target.path).replace(/\.(xcworkspace|xcodeproj)$/, '');
-  const exact = candidates.find((s) => s.toLowerCase() === baseName.toLowerCase());
-  if (exact) return exact;
-
-  if (candidates.length === 0) {
-    throw new Error(`No buildable schemes found in ${basename(target.path)}. Pass --scheme explicitly.`);
-  }
-  throw new Error(
-    `Multiple schemes found (${candidates.join(', ')}). Pass --scheme or save it in ota.json.`,
-  );
+  return selectSchemeFromList(schemes, target.path);
 }
 
 export function defaultBuildNumber(now = new Date()): string {
@@ -147,23 +185,45 @@ export function buildSignedIpa(options: BuildIpaOptions): {
     );
   }
 
+  const method = options.method || 'debugging';
+  if (!isValidExportMethod(method)) {
+    throw new Error(
+      `Unsupported export method "${method}". Allowed: ${[...ALLOWED_EXPORT_METHODS].join(', ')}.`,
+    );
+  }
+
   const target = detectXcodeTarget(options.cwd, options.workspace, options.project);
   const scheme = options.scheme || detectScheme(target, options.cwd);
   const configuration = options.configuration || 'Release';
-  const method = options.method || 'debugging';
   const buildNumber = options.buildNumber || defaultBuildNumber();
+  const log = (msg: string) => {
+    if (options.logToStderr) console.error(msg);
+    else console.log(msg);
+  };
 
   const workDir = mkdtempSync(join(tmpdir(), 'ota-build-'));
+  let cleaned = false;
   const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    process.off('SIGINT', onSignal);
+    process.off('SIGTERM', onSignal);
     try {
       rmSync(workDir, { recursive: true, force: true });
     } catch {
       // Ignore cleanup errors
     }
   };
+  const onSignal = (signal: NodeJS.Signals) => {
+    cleanup();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
 
   try {
-    const archivePath = join(workDir, `${scheme}.xcarchive`);
+    // Fixed filename avoids issues when scheme contains "/" or ".."
+    const archivePath = join(workDir, 'App.xcarchive');
     const exportDir = join(workDir, 'export');
     const exportOptionsPath = join(workDir, 'ExportOptions.plist');
 
@@ -186,7 +246,7 @@ export function buildSignedIpa(options: BuildIpaOptions): {
 
     const targetFlag = target.kind === 'workspace' ? '-workspace' : '-project';
 
-    console.log(`Archiving ${scheme} (${configuration}, build ${buildNumber})…`);
+    log(`Archiving ${scheme} (${configuration}, build ${buildNumber})…`);
     run(
       'xcodebuild',
       [
@@ -206,10 +266,10 @@ export function buildSignedIpa(options: BuildIpaOptions): {
         `DEVELOPMENT_TEAM=${options.team}`,
         `CURRENT_PROJECT_VERSION=${buildNumber}`,
       ],
-      { cwd: options.cwd },
+      { cwd: options.cwd, logToStderr: options.logToStderr },
     );
 
-    console.log(`Signing & exporting .ipa (${method})…`);
+    log(`Signing & exporting .ipa (${method})…`);
     run(
       'xcodebuild',
       [
@@ -223,7 +283,7 @@ export function buildSignedIpa(options: BuildIpaOptions): {
         exportDir,
         '-allowProvisioningUpdates',
       ],
-      { cwd: options.cwd },
+      { cwd: options.cwd, logToStderr: options.logToStderr },
     );
 
     const ipas = readdirSync(exportDir).filter((f) => f.endsWith('.ipa'));
@@ -254,7 +314,9 @@ export function describeIpa(ipaPath: string, fallbackTitle: string): BuildInfo {
   const tmp = mkdtempSync(join(tmpdir(), 'ota-plist-'));
   try {
     const plistFile = join(tmp, 'Info.plist');
-    const extracted = spawnSync('unzip', ['-p', ipaPath, plistEntry], { maxBuffer: 16 * 1024 * 1024 });
+    const extracted = spawnSync('unzip', ['-p', ipaPath, escapeUnzipPattern(plistEntry)], {
+      maxBuffer: 16 * 1024 * 1024,
+    });
     if (extracted.status !== 0) {
       throw new Error(`Could not extract Info.plist from ${ipaPath}.`);
     }
@@ -288,30 +350,88 @@ export function describeIpa(ipaPath: string, fallbackTitle: string): BuildInfo {
   }
 }
 
+function readIconPrefixesFromPlist(plistFile: string): string[] {
+  const res = run(
+    'plutil',
+    ['-extract', 'CFBundleIcons.CFBundlePrimaryIcon.CFBundleIconFiles', 'json', '-o', '-', plistFile],
+    { capture: true, allowFailure: true },
+  );
+  if (!res.ok) return [];
+  try {
+    const parsed = JSON.parse(res.stdout);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((x): x is string => typeof x === 'string' && x.length > 0);
+    }
+  } catch {
+    // Ignore
+  }
+  return [];
+}
+
+function scoreIconFilename(filename: string, sizeBytes: number): number {
+  const dimMatch = /(\d+)x\1(?:@([23])x)?/i.exec(filename);
+  if (dimMatch) {
+    const basePx = Number.parseInt(dimMatch[1], 10);
+    const scale = dimMatch[2] ? Number.parseInt(dimMatch[2], 10) : 1;
+    const effectivePx = basePx * scale;
+    // Prefer icons up to 180-1024px (60x60@3x = 180, 76x76@2x = 152, etc.)
+    return effectivePx * 10_000 + sizeBytes;
+  }
+  return sizeBytes;
+}
+
 export function extractAppIcon(ipaPath: string): Buffer | null {
   const listRes = run('unzip', ['-Z1', ipaPath], { capture: true, allowFailure: true });
   if (!listRes.ok) return null;
 
-  const iconEntries = listRes.stdout
-    .split('\n')
-    .filter((entry) => /^Payload\/[^/]+\.app\/AppIcon[^/]*\.png$/i.test(entry));
-  if (iconEntries.length === 0) return null;
+  const entries = listRes.stdout.split('\n');
+  const plistEntry = entries.find((entry) => /^Payload\/[^/]+\.app\/Info\.plist$/.test(entry));
+  const appPrefix = plistEntry ? plistEntry.slice(0, -'Info.plist'.length) : null;
 
   const tmp = mkdtempSync(join(tmpdir(), 'ota-icon-'));
   try {
-    // Extract candidates and pick the largest (usually 60x60@3x = 180px or 76x76@2x = 152px)
+    let iconPrefixes: string[] = [];
+    if (plistEntry) {
+      const plistFile = join(tmp, 'Info.plist');
+      const extracted = spawnSync('unzip', ['-p', ipaPath, escapeUnzipPattern(plistEntry)], {
+        maxBuffer: 16 * 1024 * 1024,
+      });
+      if (extracted.status === 0 && extracted.stdout?.length) {
+        writeFileSync(plistFile, extracted.stdout);
+        iconPrefixes = readIconPrefixesFromPlist(plistFile);
+      }
+    }
+
+    let iconEntries: string[] = [];
+    if (appPrefix && iconPrefixes.length > 0) {
+      iconEntries = entries.filter((entry) => {
+        if (!entry.startsWith(appPrefix) || !entry.toLowerCase().endsWith('.png')) return false;
+        const name = entry.slice(appPrefix.length);
+        if (name.includes('/')) return false;
+        return iconPrefixes.some((prefix) => name.startsWith(prefix));
+      });
+    }
+
+    if (iconEntries.length === 0) {
+      iconEntries = entries.filter((entry) =>
+        /^Payload\/[^/]+\.app\/AppIcon[^/]*\.png$/i.test(entry),
+      );
+    }
+    if (iconEntries.length === 0) return null;
+
     let bestPath: string | null = null;
     let bestScore = -1;
 
     for (let i = 0; i < iconEntries.length; i++) {
       const entry = iconEntries[i];
       const rawPath = join(tmp, `raw-${i}.png`);
-      const out = spawnSync('unzip', ['-p', ipaPath, entry], { maxBuffer: 16 * 1024 * 1024 });
+      const out = spawnSync('unzip', ['-p', ipaPath, escapeUnzipPattern(entry)], {
+        maxBuffer: 16 * 1024 * 1024,
+      });
       if (out.status !== 0 || !out.stdout || out.stdout.length === 0) continue;
       writeFileSync(rawPath, out.stdout);
       const size = statSync(rawPath).size;
-      const bonus = entry.includes('@3x') ? 1_000_000 : entry.includes('@2x') ? 500_000 : 0;
-      const score = bonus + size;
+      const score = scoreIconFilename(basename(entry), size);
       if (score > bestScore) {
         bestScore = score;
         bestPath = rawPath;
@@ -320,7 +440,7 @@ export function extractAppIcon(ipaPath: string): Buffer | null {
 
     if (!bestPath) return null;
 
-    // iOS .ipa PNGs are typically CgBI-crushed; convert to standard PNG with sips (macOS) or pngcrush.
+    // iOS .ipa PNGs are typically CgBI-crushed; convert to standard PNG with pngcrush or sips.
     const cleanPath = join(tmp, 'icon.png');
     const pngcrush = run(
       'xcrun',

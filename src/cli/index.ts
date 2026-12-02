@@ -1,20 +1,26 @@
 #!/usr/bin/env node
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { basename, resolve } from 'node:path';
+import { basename, dirname, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import {
+  ALLOWED_EXPORT_METHODS,
   formatBytes,
+  isPngBytes,
+  isValidExportMethod,
   isValidSlug,
   normalizeSlug,
+  parseBuildInfo,
 } from '../shared/types.js';
 import { OtaClient } from './client.js';
 import {
+  getProjectConfigPath,
   getUserConfigPath,
   maskSecret,
   type ProjectConfig,
   readUserConfig,
   resolveServerConfig,
+  validateServerUrl,
   writeProjectConfig,
   writeUserConfig,
 } from './config.js';
@@ -48,6 +54,18 @@ const VALUE_FLAGS = new Set([
   'token',
 ]);
 
+const BOOLEAN_FLAGS = new Set([
+  'no-icon',
+  'verbose',
+  'json',
+  'yes',
+  'force',
+  'help',
+  'version',
+]);
+
+const MAX_ICON_BYTES = 2 * 1024 * 1024;
+
 export function parseArgs(argv: string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
@@ -62,18 +80,23 @@ export function parseArgs(argv: string[]): ParsedArgs {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
         const key = arg.slice(2, eq);
+        if (!VALUE_FLAGS.has(key)) {
+          throw new Error(`Unknown flag --${key}. Run \`ota help\` for usage.`);
+        }
         flags[key] = arg.slice(eq + 1);
       } else {
         const key = arg.slice(2);
         if (VALUE_FLAGS.has(key)) {
           const next = argv[i + 1];
-          if (next === undefined || next.startsWith('--')) {
+          if (next === undefined) {
             throw new Error(`Flag --${key} requires a value.`);
           }
           flags[key] = next;
           i++;
-        } else {
+        } else if (BOOLEAN_FLAGS.has(key)) {
           flags[key] = true;
+        } else {
+          throw new Error(`Unknown flag --${key}. Run \`ota help\` for usage.`);
         }
       }
     } else if (arg === '-h') {
@@ -82,6 +105,8 @@ export function parseArgs(argv: string[]): ParsedArgs {
       flags.version = true;
     } else if (arg === '-y') {
       flags.yes = true;
+    } else if (arg.startsWith('-') && arg.length > 1) {
+      throw new Error(`Unknown flag ${arg}. Run \`ota help\` for usage.`);
     } else {
       positionals.push(arg);
     }
@@ -100,13 +125,23 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
   return flags[key] === true;
 }
 
+function readPackageVersion(): string {
+  try {
+    const pkgPath = resolve(dirname(fileURLToPath(import.meta.url)), '../../package.json');
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: string };
+    return pkg.version ?? '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+}
+
 function printHelp(): void {
   console.log(`ota — publish and manage over-the-air (OTA) iOS builds
 
 Usage:
   ota login [--url <url>] [--token <token>] [--team <TEAM_ID>]
   ota config
-  ota init [--app <slug>] [--project <path>] [--workspace <path>] [--scheme <name>]
+  ota init [--app <slug>] [--project <path>] [--workspace <path>] [--scheme <name>] [--force]
   ota publish [options]
   ota apps [--json]
   ota status [app] [--json]
@@ -128,46 +163,98 @@ Publish options:
   --verbose               Show full xcodebuild output
   --url <url>             Override OTA server URL (or set OTA_URL)
   --token <token>         Override publish token (or set OTA_TOKEN)
-  --json                  Output JSON response
+  --json                  Output JSON response (routes build logs to stderr)
 
 Configuration precedence:
   CLI flags > env vars (OTA_URL, OTA_TOKEN, DEVELOPMENT_TEAM) > ./ota.json > ~/.config/ota/config.json
 `);
 }
 
+async function promptSecret(promptText: string): Promise<string> {
+  if (!process.stdin.isTTY) {
+    throw new Error('Cannot prompt for secret without a TTY.');
+  }
+  return new Promise((resolvePrompt, rejectPrompt) => {
+    process.stdout.write(promptText);
+    const stdin = process.stdin;
+    const wasRaw = stdin.isRaw;
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+
+    let value = '';
+    const cleanup = () => {
+      stdin.setRawMode(Boolean(wasRaw));
+      stdin.pause();
+      stdin.off('data', onData);
+    };
+    const onData = (chunk: string) => {
+      for (const ch of chunk) {
+        if (ch === '\r' || ch === '\n') {
+          cleanup();
+          process.stdout.write('\n');
+          resolvePrompt(value.trim());
+          return;
+        }
+        if (ch === '\u0003') {
+          cleanup();
+          process.stdout.write('\n');
+          rejectPrompt(new Error('Cancelled.'));
+          return;
+        }
+        if (ch === '\u007f' || ch === '\b') {
+          if (value.length > 0) value = value.slice(0, -1);
+        } else {
+          value += ch;
+        }
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
 async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> {
   const existing = readUserConfig();
-  let url = strFlag(flags, 'url');
-  let token = strFlag(flags, 'token');
-  let team = strFlag(flags, 'team');
+  let url = strFlag(flags, 'url') || process.env.OTA_URL;
+  let token = strFlag(flags, 'token') || process.env.OTA_TOKEN;
+  let team = strFlag(flags, 'team') || process.env.DEVELOPMENT_TEAM;
 
   if (!url || !token) {
     if (!process.stdin.isTTY) {
-      throw new Error('Pass --url and --token when running non-interactively.');
+      throw new Error('Set OTA_URL and OTA_TOKEN (or pass --url and --token) when running non-interactively.');
     }
     const rl = createInterface({ input: process.stdin, output: process.stdout });
     try {
       if (!url) {
-        const prompt = existing.url ? `OTA server URL [${existing.url}]: ` : 'OTA server URL (e.g. https://ota.example.com): ';
+        const prompt = existing.url
+          ? `OTA server URL [${existing.url}]: `
+          : 'OTA server URL (e.g. https://ota.example.com): ';
         const ans = (await rl.question(prompt)).trim();
         url = ans || existing.url;
       }
-      if (!token) {
-        const prompt = existing.token
-          ? `Publish token [${maskSecret(existing.token)}]: `
-          : 'Publish token (OTA_PUBLISH_TOKEN): ';
-        const ans = (await rl.question(prompt)).trim();
-        token = ans || existing.token;
-      }
-      if (!team) {
+    } finally {
+      rl.close();
+    }
+
+    if (!token) {
+      const prompt = existing.token
+        ? `Publish token [${maskSecret(existing.token)}] (hidden, Enter to keep): `
+        : 'Publish token (OTA_PUBLISH_TOKEN, hidden): ';
+      const ans = await promptSecret(prompt);
+      token = ans || existing.token;
+    }
+
+    if (!team) {
+      const rl2 = createInterface({ input: process.stdin, output: process.stdout });
+      try {
         const prompt = existing.team
           ? `Default Apple Team ID (optional) [${existing.team}]: `
           : 'Default Apple Team ID (10 chars, optional): ';
-        const ans = (await rl.question(prompt)).trim();
+        const ans = (await rl2.question(prompt)).trim();
         team = ans || existing.team;
+      } finally {
+        rl2.close();
       }
-    } finally {
-      rl.close();
     }
   }
 
@@ -175,6 +262,8 @@ async function cmdLogin(flags: Record<string, string | boolean>): Promise<void> 
   if (!/^https?:\/\//i.test(url)) {
     url = `https://${url}`;
   }
+  url = validateServerUrl(url);
+
   if (!token) throw new Error('Publish token is required.');
   if (team && !/^[A-Z0-9]{10}$/.test(team)) {
     throw new Error('Apple Team ID must be 10 uppercase alphanumeric characters.');
@@ -199,33 +288,43 @@ function cmdConfig(flags: Record<string, string | boolean>): void {
   console.log(`Publish token:  ${maskSecret(resolved.token)}`);
   console.log(`Apple Team ID:  ${resolved.team ?? '(not set)'}`);
   if (Object.keys(resolved.projectConfig).length > 0) {
-    console.log(`Project config: ${resolve(process.cwd(), 'ota.json')}`);
+    console.log(`Project config: ${getProjectConfigPath()}`);
     console.log(JSON.stringify(resolved.projectConfig, null, 2));
   }
 }
 
 function cmdInit(flags: Record<string, string | boolean>): void {
   const cwd = process.cwd();
-  let project = strFlag(flags, 'project');
-  let workspace = strFlag(flags, 'workspace');
+  const existingPath = getProjectConfigPath(cwd);
+  if (existsSync(existingPath) && !boolFlag(flags, 'force')) {
+    throw new Error(`${existingPath} already exists. Pass --force to overwrite it.`);
+  }
+
+  const flagProject = strFlag(flags, 'project');
+  const flagWorkspace = strFlag(flags, 'workspace');
+  if (flagProject && flagWorkspace) {
+    throw new Error('Pass either --project or --workspace, not both.');
+  }
+
+  let project = flagProject;
+  let workspace = flagWorkspace;
   let scheme = strFlag(flags, 'scheme');
 
-  if (!project && !workspace) {
-    try {
-      const target = detectXcodeTarget(cwd);
-      const rel = target.path.startsWith(`${cwd}/`) ? target.path.slice(cwd.length + 1) : target.path;
-      if (target.kind === 'workspace') workspace = rel;
-      else project = rel;
-      if (!scheme) {
-        try {
-          scheme = detectScheme(target, cwd);
-        } catch {
-          // Leave scheme unset if ambiguous
-        }
+  try {
+    const target = detectXcodeTarget(cwd, workspace, project);
+    const rel = relative(cwd, target.path) || target.path;
+    if (target.kind === 'workspace') workspace = rel;
+    else project = rel;
+    if (!scheme) {
+      try {
+        scheme = detectScheme(target, cwd);
+      } catch {
+        // Leave scheme unset if ambiguous
       }
-    } catch {
-      // Allow init even without an Xcode project yet
     }
+  } catch (err) {
+    if (flagProject || flagWorkspace) throw err;
+    // Allow init even without an Xcode project yet
   }
 
   const rawSlug = strFlag(flags, 'app') || normalizeSlug(scheme || basename(cwd));
@@ -266,14 +365,29 @@ function requireClient(flags: Record<string, string | boolean>): {
   };
 }
 
+export function resolveXcodeTargetFlags(
+  flags: Record<string, string | boolean>,
+  proj: ProjectConfig,
+): { workspace?: string; project?: string } {
+  const flagWorkspace = strFlag(flags, 'workspace');
+  const flagProject = strFlag(flags, 'project');
+  if (flagWorkspace && flagProject) {
+    throw new Error('Pass either --workspace or --project, not both.');
+  }
+  if (flagWorkspace) return { workspace: flagWorkspace };
+  if (flagProject) return { project: flagProject };
+  if (proj.workspace) return { workspace: proj.workspace };
+  if (proj.project) return { project: proj.project };
+  return {};
+}
+
 async function cmdPublish(flags: Record<string, string | boolean>): Promise<void> {
   const cwd = process.cwd();
   const { client, resolved } = requireClient(flags);
   const proj = resolved.projectConfig;
 
   const givenIpa = strFlag(flags, 'ipa');
-  const workspace = strFlag(flags, 'workspace') ?? proj.workspace;
-  const project = strFlag(flags, 'project') ?? proj.project;
+  const { workspace, project } = resolveXcodeTargetFlags(flags, proj);
   const schemeFlag = strFlag(flags, 'scheme') ?? proj.scheme;
   const configuration = strFlag(flags, 'configuration') ?? proj.configuration;
   const method = strFlag(flags, 'method') ?? proj.method;
@@ -283,6 +397,32 @@ async function cmdPublish(flags: Record<string, string | boolean>): Promise<void
   const noIcon = boolFlag(flags, 'no-icon');
   const verbose = boolFlag(flags, 'verbose');
   const asJson = boolFlag(flags, 'json');
+
+  // Pre-validate flags before running a slow xcodebuild archive
+  const explicitApp = strFlag(flags, 'app') || proj.app;
+  if (explicitApp && !isValidSlug(explicitApp)) {
+    throw new Error(
+      `Invalid app slug "${explicitApp}". Use lowercase letters, numbers, hyphens, or underscores.`,
+    );
+  }
+  if (method && !isValidExportMethod(method)) {
+    throw new Error(
+      `Unsupported export method "${method}". Allowed: ${[...ALLOWED_EXPORT_METHODS].join(', ')}.`,
+    );
+  }
+
+  let preloadedCustomIcon: Buffer | null = null;
+  if (!noIcon && customIcon) {
+    const iconPath = resolve(cwd, customIcon);
+    if (!existsSync(iconPath)) throw new Error(`Icon file not found: ${iconPath}`);
+    preloadedCustomIcon = readFileSync(iconPath);
+    if (preloadedCustomIcon.byteLength === 0 || preloadedCustomIcon.byteLength > MAX_ICON_BYTES) {
+      throw new Error(`Icon must be between 1 byte and 2 MB (${iconPath}).`);
+    }
+    if (!isPngBytes(preloadedCustomIcon)) {
+      throw new Error(`Icon must be a valid PNG image (${iconPath}).`);
+    }
+  }
 
   let cleanup: (() => void) | undefined;
   let ipaPath: string;
@@ -310,30 +450,34 @@ async function cmdPublish(flags: Record<string, string | boolean>): Promise<void
         team: resolved.team,
         buildNumber,
         quiet: !verbose,
+        logToStderr: asJson,
       });
       ipaPath = built.ipaPath;
       detectedScheme = built.scheme;
       cleanup = built.cleanup;
     }
 
-    const rawSlug = strFlag(flags, 'app') || proj.app || normalizeSlug(detectedScheme || basename(cwd));
+    const rawSlug = explicitApp || normalizeSlug(detectedScheme || basename(cwd));
     if (!isValidSlug(rawSlug)) {
       throw new Error(
         `Invalid app slug "${rawSlug}". Pass --app <slug> using lowercase letters, numbers, hyphens, or underscores.`,
       );
     }
 
-    const info = describeIpa(ipaPath, rawSlug);
-    if (notes) info.notes = notes;
+    const rawInfo = describeIpa(ipaPath, rawSlug);
+    if (notes) rawInfo.notes = notes;
+    const info = parseBuildInfo(rawInfo);
+    if (!info) {
+      throw new Error(
+        `Invalid build metadata extracted from IPA: ${JSON.stringify(rawInfo)}. Check CFBundleIdentifier, version, build, title, and notes.`,
+      );
+    }
 
     let iconBytes: Buffer | null = null;
     if (!noIcon) {
-      if (customIcon) {
-        const iconPath = resolve(cwd, customIcon);
-        if (!existsSync(iconPath)) throw new Error(`Icon file not found: ${iconPath}`);
-        iconBytes = readFileSync(iconPath);
-      } else {
-        iconBytes = extractAppIcon(ipaPath);
+      iconBytes = preloadedCustomIcon ?? extractAppIcon(ipaPath);
+      if (iconBytes && (iconBytes.byteLength > MAX_ICON_BYTES || !isPngBytes(iconBytes))) {
+        iconBytes = null;
       }
     }
 
@@ -349,7 +493,7 @@ async function cmdPublish(flags: Record<string, string | boolean>): Promise<void
       ipaPath,
       info,
       iconBytes,
-      onProgress: asJson ? undefined : (msg) => console.log(`  ${msg}`),
+      onProgress: asJson ? (msg) => console.error(`  ${msg}`) : (msg) => console.log(`  ${msg}`),
     });
 
     if (asJson) {
@@ -450,7 +594,7 @@ async function cmdDelete(positionals: string[], flags: Record<string, string | b
 export async function main(argv = process.argv.slice(2)): Promise<void> {
   const parsed = parseArgs(argv);
   if (boolFlag(parsed.flags, 'version')) {
-    console.log('ota 0.1.0');
+    console.log(`ota ${readPackageVersion()}`);
     return;
   }
   if (boolFlag(parsed.flags, 'help') || parsed.command === 'help') {

@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import worker from '../src/worker/index.js';
+import worker, { sanitizeNextPath } from '../src/worker/index.js';
 import type { Env } from '../src/worker/crypto.js';
+import { pruneAppBuilds } from '../src/worker/storage.js';
 import { createTestEnv } from './helpers.js';
+
+const VALID_PNG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
 
 async function publishSampleApp(
   env: Env,
@@ -26,7 +29,11 @@ async function publishSampleApp(
   const putRes = await worker.fetch(
     new Request(`https://ota.example.com/api/publish/apps/${slug}/uploads/${buildId}/ipa`, {
       method: 'PUT',
-      headers: { ...auth, 'Content-Type': 'application/octet-stream' },
+      headers: {
+        ...auth,
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(Buffer.byteLength(ipaContent)),
+      },
       body: ipaContent,
     }),
     env,
@@ -73,6 +80,10 @@ test('publish API fails closed without OTA_PUBLISH_TOKEN and rejects bad tokens'
   );
   assert.equal(res503.status, 503);
 
+  // Signing also fails closed on web pages when no signing secret or publish token is set
+  const web503 = await worker.fetch(new Request('https://ota.example.com/'), unconfigured);
+  assert.equal(web503.status, 503);
+
   const { env } = createTestEnv();
   const res401 = await worker.fetch(
     new Request('https://ota.example.com/api/publish/apps', {
@@ -83,16 +94,21 @@ test('publish API fails closed without OTA_PUBLISH_TOKEN and rejects bad tokens'
   assert.equal(res401.status, 401);
 });
 
-test('multi-app publish, directory page, per-app install page, and signed iOS manifest/IPA/icon flow', async () => {
+test('multi-app publish, login, security headers, manifest HEAD, and Range/206/416 downloads', async () => {
   const { env } = createTestEnv({ OTA_PASSWORD: 'secret-web-password' });
-  const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4]);
 
   const pub1 = await publishSampleApp(
     env,
     'sample_app',
-    { bundleId: 'com.example.sample', version: '1.2.0', build: '100', title: 'Sample App', notes: 'First build' },
-    'SAMPLE-IPA-DATA',
-    fakePng,
+    {
+      bundleId: 'com.example.sample',
+      version: '1.2.0',
+      build: '100',
+      title: 'Sample <App> & "Friends"',
+      notes: 'Notes <script>alert(1)</script>',
+    },
+    '0123456789ABCDEFGHIJ',
+    VALID_PNG,
   );
   assert.equal(pub1.pageUrl, 'https://ota.example.com/sample_app');
 
@@ -103,24 +119,71 @@ test('multi-app publish, directory page, per-app install page, and signed iOS ma
     'OTHER-IPA-DATA',
   );
 
-  // Unauthenticated web request redirects to login form
-  const gated = await worker.fetch(new Request('https://ota.example.com/sample_app'), env);
-  assert.equal(gated.status, 200);
-  const gatedHtml = await gated.text();
-  assert.match(gatedHtml, /action="\/login"/);
-  assert.match(gatedHtml, /value="\/sample_app"/);
+  // GET /login renders login with next=/ (not /login)
+  const getLogin = await worker.fetch(new Request('https://ota.example.com/login'), env);
+  assert.equal(getLogin.status, 200);
+  const getLoginHtml = await getLogin.text();
+  assert.match(getLoginHtml, /value="\/"/);
+  assert.equal(getLogin.headers.get('X-Frame-Options'), 'DENY');
+  assert.equal(getLogin.headers.get('X-Content-Type-Options'), 'nosniff');
 
-  // Unauthenticated API returns 401
-  const gatedApi = await worker.fetch(new Request('https://ota.example.com/api/apps'), env);
-  assert.equal(gatedApi.status, 401);
+  // Wrong password returns 401
+  const badLogin = await worker.fetch(
+    new Request('https://ota.example.com/login', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://ota.example.com',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ password: 'wrong', next: '/sample_app' }).toString(),
+    }),
+    env,
+  );
+  assert.equal(badLogin.status, 401);
 
-  // Login with correct password redirects back to /sample_app with session cookie
-  const form = new URLSearchParams({ password: 'secret-web-password', next: '/sample_app' });
+  // Malformed login content-type returns 400 (not 500)
+  const malformedLogin = await worker.fetch(
+    new Request('https://ota.example.com/login', {
+      method: 'POST',
+      headers: { Origin: 'https://ota.example.com', 'Content-Type': 'application/json' },
+      body: '{}',
+    }),
+    env,
+  );
+  assert.equal(malformedLogin.status, 400);
+
+  // Cross-origin login and logout are rejected with 403
+  const crossOriginLogin = await worker.fetch(
+    new Request('https://ota.example.com/login', {
+      method: 'POST',
+      headers: {
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ password: 'secret-web-password', next: '/sample_app' }).toString(),
+    }),
+    env,
+  );
+  assert.equal(crossOriginLogin.status, 403);
+
+  const crossOriginLogout = await worker.fetch(
+    new Request('https://ota.example.com/logout', {
+      method: 'POST',
+      headers: { Origin: 'https://evil.example' },
+    }),
+    env,
+  );
+  assert.equal(crossOriginLogout.status, 403);
+
+  // Valid login redirects safely to /sample_app
   const loginRes = await worker.fetch(
     new Request('https://ota.example.com/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
+      headers: {
+        Origin: 'https://ota.example.com',
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({ password: 'secret-web-password', next: '/sample_app' }).toString(),
     }),
     env,
   );
@@ -129,138 +192,208 @@ test('multi-app publish, directory page, per-app install page, and signed iOS ma
   const cookie = loginRes.headers.get('Set-Cookie')?.split(';')[0] ?? '';
   assert.match(cookie, /^ota_session=/);
 
-  // Directory page lists both apps
-  const dirRes = await worker.fetch(
-    new Request('https://ota.example.com/', { headers: { Cookie: cookie } }),
-    env,
-  );
-  const dirHtml = await dirRes.text();
-  assert.match(dirHtml, /Sample App/);
-  assert.match(dirHtml, /Other App/);
-  assert.match(dirHtml, /href="\/sample_app"/);
-  assert.match(dirHtml, /href="\/other-app"/);
-
-  // App install page has itms-services link
+  // App install page escapes HTML and embeds signed manifest link
   const appRes = await worker.fetch(
     new Request('https://ota.example.com/sample_app', { headers: { Cookie: cookie } }),
     env,
   );
   const appHtml = await appRes.text();
-  assert.match(appHtml, /First build/);
+  assert.doesNotMatch(appHtml, /<script>alert\(1\)<\/script>/);
+  assert.match(appHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+
   const linkMatch = /href="(itms-services:\/\/\?action=download-manifest&amp;url=[^"]+)"/.exec(appHtml);
   assert.ok(linkMatch, 'Expected itms-services link on install page');
   const rawItms = linkMatch[1].replaceAll('&amp;', '&');
   const manifestUrl = decodeURIComponent(rawItms.split('url=')[1]);
 
-  // iOS fetches manifest.plist WITHOUT any cookies
+  // HEAD on manifest returns Content-Length
+  const manifestHead = await worker.fetch(new Request(manifestUrl, { method: 'HEAD' }), env);
+  assert.equal(manifestHead.status, 200);
+  assert.ok(Number(manifestHead.headers.get('Content-Length')) > 100);
+
+  // GET manifest without cookies succeeds
   const manifestRes = await worker.fetch(new Request(manifestUrl), env);
   assert.equal(manifestRes.status, 200);
-  assert.match(manifestRes.headers.get('Content-Type') ?? '', /text\/xml/);
   const xml = await manifestRes.text();
-  assert.match(xml, /<string>com\.example\.sample<\/string>/);
-  assert.match(xml, /<string>Sample App<\/string>/);
+  assert.match(xml, /Sample &lt;App&gt; &amp; &quot;Friends&quot;/);
   assert.match(xml, /display-image/);
 
-  // Extract signed IPA and icon URLs from manifest XML
   const ipaUrlMatch = /software-package<\/string>\s*<key>url<\/key>\s*<string>([^<]+)<\/string>/.exec(xml);
-  assert.ok(ipaUrlMatch, 'Expected signed IPA URL in manifest');
+  assert.ok(ipaUrlMatch);
   const ipaUrl = ipaUrlMatch[1].replaceAll('&amp;', '&');
 
-  const ipaHead = await worker.fetch(new Request(ipaUrl, { method: 'HEAD' }), env);
-  assert.equal(ipaHead.status, 200);
-  assert.equal(ipaHead.headers.get('Content-Length'), String('SAMPLE-IPA-DATA'.length));
+  // Range request returns 206 Partial Content
+  const rangeRes = await worker.fetch(
+    new Request(ipaUrl, { headers: { Range: 'bytes=5-9' } }),
+    env,
+  );
+  assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('Accept-Ranges'), 'bytes');
+  assert.equal(rangeRes.headers.get('Content-Range'), 'bytes 5-9/20');
+  assert.equal(rangeRes.headers.get('Content-Length'), '5');
+  assert.equal(await rangeRes.text(), '56789');
 
-  const ipaGet = await worker.fetch(new Request(ipaUrl), env);
-  assert.equal(ipaGet.status, 200);
-  assert.equal(await ipaGet.text(), 'SAMPLE-IPA-DATA');
+  // Unsatisfiable range returns 416
+  const range416 = await worker.fetch(
+    new Request(ipaUrl, { headers: { Range: 'bytes=50-60' } }),
+    env,
+  );
+  assert.equal(range416.status, 416);
+  assert.equal(range416.headers.get('Content-Range'), 'bytes */20');
 
-  // Tampered signature must fail with 403
-  const tamperedUrl = `${ipaUrl.slice(0, -4)}AAAA`;
-  const tamperedRes = await worker.fetch(new Request(tamperedUrl), env);
-  assert.equal(tamperedRes.status, 403);
+  // Cross-file signature replay (manifest signature used on app.ipa) fails with 403
+  const replayUrl = manifestUrl.replace('manifest.plist', 'app.ipa');
+  const replayRes = await worker.fetch(new Request(replayUrl), env);
+  assert.equal(replayRes.status, 403);
 });
 
-test('multipart upload reassembles parts and prunes old builds per app', async () => {
-  const { env } = createTestEnv({ KEEP_BUILDS: '2' });
+test('sanitizeNextPath blocks open redirect payloads and login loops', () => {
+  assert.equal(sanitizeNextPath('/'), '/');
+  assert.equal(sanitizeNextPath('/my-app'), '/my-app');
+  assert.equal(sanitizeNextPath('/my_app/install'), '/my_app/install');
+  assert.equal(sanitizeNextPath('//evil.com'), '/');
+  assert.equal(sanitizeNextPath('/\\evil.com'), '/');
+  assert.equal(sanitizeNextPath('/\t/evil.com'), '/');
+  assert.equal(sanitizeNextPath('/my-app\r\nX-Injected: 1'), '/');
+  assert.equal(sanitizeNextPath('/login'), '/');
+  assert.equal(sanitizeNextPath('/logout'), '/');
+  assert.equal(sanitizeNextPath('https://evil.com'), '/');
+});
+
+test('finalized builds are immutable across upload, icon, complete, and abort endpoints', async () => {
+  const { env } = createTestEnv();
   const auth = { Authorization: `Bearer ${env.OTA_PUBLISH_TOKEN}` };
-
-  // Upload 2 builds via single-shot first (with small timestamp gaps by waiting or direct)
-  await publishSampleApp(
+  const pub = await publishSampleApp(
     env,
-    'big-game',
-    { bundleId: 'com.example.game', version: '1.0', build: '1', title: 'Big Game' },
-    'OLD-BUILD-1',
+    'immutable-app',
+    { bundleId: 'com.example.imm', version: '1.0', build: '1', title: 'Immutable' },
+    'ORIGINAL-BYTES',
   );
-  // Ensure distinct timestamp-ordered build IDs
-  await new Promise((r) => setTimeout(r, 1050));
+  const id = pub.build.id;
 
-  await publishSampleApp(
-    env,
-    'big-game',
-    { bundleId: 'com.example.game', version: '1.0', build: '2', title: 'Big Game' },
-    'OLD-BUILD-2',
-  );
-  await new Promise((r) => setTimeout(r, 1050));
-
-  // Now upload build 3 via multipart
-  const initRes = await worker.fetch(
-    new Request('https://ota.example.com/api/publish/apps/big-game/uploads', {
-      method: 'POST',
-      headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ multipart: true }),
+  const overwriteIpa = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/immutable-app/uploads/${id}/ipa`, {
+      method: 'PUT',
+      headers: auth,
+      body: 'TAMPERED-BYTES',
     }),
     env,
   );
-  assert.equal(initRes.status, 201);
-  const { buildId, uploadId } = (await initRes.json()) as { buildId: string; uploadId: string };
-  assert.ok(uploadId);
+  assert.equal(overwriteIpa.status, 409);
 
-  const p1Res = await worker.fetch(
-    new Request(
-      `https://ota.example.com/api/publish/apps/big-game/uploads/${buildId}/parts/1?uploadId=${uploadId}`,
-      { method: 'PUT', headers: auth, body: 'PART-ONE-' },
-    ),
+  const overwriteIcon = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/immutable-app/uploads/${id}/icon`, {
+      method: 'PUT',
+      headers: auth,
+      body: VALID_PNG,
+    }),
     env,
   );
-  const p1 = (await p1Res.json()) as { partNumber: number; etag: string };
+  assert.equal(overwriteIcon.status, 409);
 
-  const p2Res = await worker.fetch(
-    new Request(
-      `https://ota.example.com/api/publish/apps/big-game/uploads/${buildId}/parts/2?uploadId=${uploadId}`,
-      { method: 'PUT', headers: auth, body: 'PART-TWO' },
-    ),
+  const reComplete = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/immutable-app/uploads/${id}/complete`, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ bundleId: 'com.example.imm', version: '1.0', build: '1', title: 'Immutable' }),
+    }),
     env,
   );
-  const p2 = (await p2Res.json()) as { partNumber: number; etag: string };
+  assert.equal(reComplete.status, 409);
 
-  const completeRes = await worker.fetch(
-    new Request(`https://ota.example.com/api/publish/apps/big-game/uploads/${buildId}/complete`, {
+  const abortPublished = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/immutable-app/uploads/${id}`, {
+      method: 'DELETE',
+      headers: auth,
+    }),
+    env,
+  );
+  assert.equal(abortPublished.status, 409);
+});
+
+test('icon validation rejects non-PNG bytes and multipart errors return structured JSON', async () => {
+  const { env } = createTestEnv();
+  const auth = { Authorization: `Bearer ${env.OTA_PUBLISH_TOKEN}` };
+
+  const initRes = await worker.fetch(
+    new Request('https://ota.example.com/api/publish/apps/val-app/uploads', {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ multipart: false }),
+    }),
+    env,
+  );
+  const { buildId } = (await initRes.json()) as { buildId: string };
+
+  const badIcon = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/val-app/uploads/${buildId}/icon`, {
+      method: 'PUT',
+      headers: auth,
+      body: '<svg>not a png</svg>',
+    }),
+    env,
+  );
+  assert.equal(badIcon.status, 400);
+
+  // Bad multipart completion returns JSON 400 instead of throwing
+  const badComplete = await worker.fetch(
+    new Request(`https://ota.example.com/api/publish/apps/val-app/uploads/${buildId}/complete`, {
       method: 'POST',
       headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        bundleId: 'com.example.game',
-        version: '1.1',
-        build: '3',
-        title: 'Big Game',
-        uploadId,
-        parts: [p1, p2],
+        bundleId: 'com.example.val',
+        version: '1.0',
+        build: '1',
+        title: 'Val',
+        uploadId: 'nonexistent-upload',
+        parts: [{ partNumber: 1, etag: 'bad' }],
       }),
     }),
     env,
   );
-  assert.equal(completeRes.status, 201);
-  const done = (await completeRes.json()) as { prunedBuilds: number; build: { bytes: number } };
-  assert.equal(done.prunedBuilds, 1);
-  assert.equal(done.build.bytes, 'PART-ONE-PART-TWO'.length);
+  assert.equal(badComplete.status, 400);
+  const errBody = (await badComplete.json()) as { error: string };
+  assert.match(errBody.error, /Failed to complete multipart upload/);
+});
 
-  // Verify only 2 builds remain
-  const latestRes = await worker.fetch(new Request('https://ota.example.com/api/apps/big-game/latest'), env);
-  const latest = (await latestRes.json()) as { recentBuilds: Array<{ build: string }> };
-  assert.equal(latest.recentBuilds.length, 2);
-  assert.deepEqual(
-    latest.recentBuilds.map((b) => b.build),
-    ['3', '2'],
+test('pruning protects active concurrent uploads and batches >1000 R2 deletes', async () => {
+  const { env, bucket } = createTestEnv({ KEEP_BUILDS: '1' });
+
+  // Active in-progress upload A (started 10 seconds ago, no build.json yet)
+  const now = Date.parse('2026-12-02T12:00:00.000Z');
+  const activeId = '20261202T115950Z-aaaaaaaaaaaa';
+  await bucket.put(`apps/race-app/builds/${activeId}/app.ipa`, 'IN-FLIGHT-IPA');
+
+  // Completed build B (newer than A)
+  const newerId = '20261202T115959Z-bbbbbbbbbbbb';
+  await bucket.put(`apps/race-app/builds/${newerId}/app.ipa`, 'NEWER-IPA');
+  await bucket.put(
+    `apps/race-app/builds/${newerId}/build.json`,
+    JSON.stringify({ bundleId: 'com.example.race', version: '1.0', build: '2', title: 'Race' }),
   );
+
+  // Stale incomplete upload C (started 3 hours ago -> should be pruned)
+  const staleId = '20261202T080000Z-cccccccccccc';
+  await bucket.put(`apps/race-app/builds/${staleId}/app.ipa`, 'STALE-IPA');
+
+  const pruned = await pruneAppBuilds(env.APP_BUILDS, 'race-app', 1, now);
+  assert.equal(pruned, 1);
+  assert.ok(await bucket.head(`apps/race-app/builds/${activeId}/app.ipa`), 'Active upload must not be pruned');
+  assert.ok(await bucket.head(`apps/race-app/builds/${newerId}/app.ipa`), 'Newest build must remain');
+  assert.equal(await bucket.head(`apps/race-app/builds/${staleId}/app.ipa`), null, 'Stale upload should be pruned');
+
+  // Batching > 1000 keys (MemoryR2Bucket throws if any single delete() exceeds 1000 keys)
+  for (let i = 0; i < 600; i++) {
+    const hex = i.toString(16).padStart(12, '0');
+    const oldId = `20261101T000000Z-${hex}`;
+    await bucket.put(`apps/batch-app/builds/${oldId}/app.ipa`, 'X');
+    await bucket.put(
+      `apps/batch-app/builds/${oldId}/build.json`,
+      JSON.stringify({ bundleId: 'com.example.batch', version: '1.0', build: String(i), title: 'Batch' }),
+    );
+  }
+  const batchPruned = await pruneAppBuilds(env.APP_BUILDS, 'batch-app', 1, now);
+  assert.equal(batchPruned, 599);
 });
 
 test('reserved slugs are rejected and delete endpoints remove builds/apps', async () => {

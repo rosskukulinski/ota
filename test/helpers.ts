@@ -9,7 +9,7 @@ export class MemoryR2Bucket {
   readonly objects = new Map<string, StoredObj>();
   private readonly multiparts = new Map<
     string,
-    { key: string; parts: Map<number, Uint8Array>; contentType?: string }
+    { key: string; parts: Map<number, { bytes: Uint8Array; etag: string }>; contentType?: string }
   >();
   private uploadSeq = 0;
 
@@ -18,6 +18,9 @@ export class MemoryR2Bucket {
     value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob | null,
     options?: R2PutOptions,
   ): Promise<R2Object> {
+    if (value instanceof ReadableStream) {
+      throw new Error('R2 put requires a known-length body (FixedLengthStream or ArrayBuffer/Uint8Array).');
+    }
     const bytes = await toBytes(value);
     const ct =
       options?.httpMetadata && !(options.httpMetadata instanceof Headers)
@@ -32,29 +35,44 @@ export class MemoryR2Bucket {
     return obj ? makeR2Object(key, obj.body.byteLength) : null;
   }
 
-  async get(key: string): Promise<R2ObjectBody | null> {
+  async get(key: string, options?: R2GetOptions): Promise<R2ObjectBody | null> {
     const obj = this.objects.get(key);
     if (!obj) return null;
-    const copy = new Uint8Array(obj.body);
+
+    let slice = new Uint8Array(obj.body);
+    const r = options?.range;
+    if (r && !(r instanceof Headers)) {
+      if ('offset' in r && typeof r.offset === 'number') {
+        const start = r.offset;
+        const end = typeof r.length === 'number' ? start + r.length : slice.byteLength;
+        slice = slice.slice(start, end);
+      } else if ('suffix' in r && typeof r.suffix === 'number') {
+        slice = slice.slice(Math.max(0, slice.byteLength - r.suffix));
+      }
+    }
+
     return {
-      ...makeR2Object(key, copy.byteLength),
+      ...makeR2Object(key, obj.body.byteLength),
       body: new ReadableStream({
         start(controller) {
-          controller.enqueue(copy);
+          controller.enqueue(slice);
           controller.close();
         },
       }),
       bodyUsed: false,
-      arrayBuffer: async () => copy.buffer.slice(copy.byteOffset, copy.byteOffset + copy.byteLength),
-      text: async () => new TextDecoder().decode(copy),
-      json: async <T>() => JSON.parse(new TextDecoder().decode(copy)) as T,
-      blob: async () => new Blob([copy]),
-      bytes: async () => copy,
+      arrayBuffer: async () => slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength),
+      text: async () => new TextDecoder().decode(slice),
+      json: async <T>() => JSON.parse(new TextDecoder().decode(slice)) as T,
+      blob: async () => new Blob([slice]),
+      bytes: async () => slice,
     } as unknown as R2ObjectBody;
   }
 
   async delete(keys: string | string[]): Promise<void> {
     const list = Array.isArray(keys) ? keys : [keys];
+    if (list.length > 1000) {
+      throw new Error(`R2 delete accepts at most 1000 keys per call (got ${list.length}).`);
+    }
     for (const k of list) {
       this.objects.delete(k);
     }
@@ -94,11 +112,15 @@ export class MemoryR2Bucket {
         partNumber: number,
         value: ReadableStream | ArrayBuffer | ArrayBufferView | string | Blob,
       ) {
+        if (value instanceof ReadableStream) {
+          throw new Error('R2 uploadPart requires a known-length body.');
+        }
         const state = bucket.multiparts.get(uploadId);
         if (!state || state.key !== key) throw new Error('Multipart upload not found');
         const bytes = await toBytes(value);
-        state.parts.set(partNumber, bytes);
-        return { partNumber, etag: `etag-${partNumber}-${bytes.byteLength}` };
+        const etag = `etag-${partNumber}-${bytes.byteLength}`;
+        state.parts.set(partNumber, { bytes, etag });
+        return { partNumber, etag };
       },
       async complete(uploadedParts: R2UploadedPart[]) {
         const state = bucket.multiparts.get(uploadId);
@@ -109,8 +131,9 @@ export class MemoryR2Bucket {
         for (const p of sorted) {
           const part = state.parts.get(p.partNumber);
           if (!part) throw new Error(`Missing part ${p.partNumber}`);
-          chunks.push(part);
-          total += part.byteLength;
+          if (part.etag !== p.etag) throw new Error(`ETag mismatch for part ${p.partNumber}`);
+          chunks.push(part.bytes);
+          total += part.bytes.byteLength;
         }
         const merged = new Uint8Array(total);
         let offset = 0;
@@ -152,25 +175,6 @@ async function toBytes(value: unknown): Promise<Uint8Array> {
   }
   if (value instanceof ArrayBuffer) return new Uint8Array(value.slice(0));
   if (value instanceof Blob) return new Uint8Array(await value.arrayBuffer());
-  if (value instanceof ReadableStream) {
-    const reader = value.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    while (true) {
-      const { done, value: chunk } = await reader.read();
-      if (done) break;
-      const arr = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
-      chunks.push(arr);
-      total += arr.byteLength;
-    }
-    const merged = new Uint8Array(total);
-    let offset = 0;
-    for (const c of chunks) {
-      merged.set(c, offset);
-      offset += c.byteLength;
-    }
-    return merged;
-  }
   throw new Error('Unsupported body type');
 }
 

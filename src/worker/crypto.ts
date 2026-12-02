@@ -9,8 +9,9 @@ export interface Env {
 }
 
 export const MANIFEST_LINK_SECONDS = 60 * 60; // 1 hour
-export const IPA_LINK_SECONDS = 10 * 60; // 10 minutes
+export const IPA_LINK_SECONDS = 60 * 60; // 1 hour
 export const ICON_LINK_SECONDS = 60 * 60; // 1 hour
+export const CLOCK_SKEW_LEEWAY_SECONDS = 60; // 1 minute tolerance between isolates
 export const SESSION_SECONDS = 7 * 24 * 60 * 60; // 7 days
 
 const encoder = new TextEncoder();
@@ -29,13 +30,18 @@ export async function timingSafeEqualString(a: string, b: string): Promise<boole
   return diff === 0;
 }
 
+export function hasSigningSecret(env: Env): boolean {
+  return Boolean(env.OTA_SIGNING_SECRET?.trim() || env.OTA_PUBLISH_TOKEN?.trim());
+}
+
 async function signingKey(env: Env): Promise<CryptoKey> {
-  const material = JSON.stringify([
-    'ota-worker-v1',
-    env.OTA_SIGNING_SECRET ?? '',
-    env.OTA_PUBLISH_TOKEN ?? '',
-    env.OTA_PASSWORD ?? '',
-  ]);
+  const signingSecret = env.OTA_SIGNING_SECRET?.trim() ?? '';
+  const publishToken = env.OTA_PUBLISH_TOKEN?.trim() ?? '';
+  const password = env.OTA_PASSWORD ?? '';
+  if (!signingSecret && !publishToken) {
+    throw new Error('Server misconfigured: set OTA_PUBLISH_TOKEN or OTA_SIGNING_SECRET.');
+  }
+  const material = JSON.stringify(['ota-worker-v1', signingSecret, publishToken, password]);
   return crypto.subtle.importKey(
     'raw',
     encoder.encode(material),
@@ -52,8 +58,9 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(str: string): Uint8Array<ArrayBuffer> {
-  const padded = str.replaceAll('-', '+').replaceAll('_', '/');
-  const binary = atob(padded);
+  const base64 = str.replaceAll('-', '+').replaceAll('_', '/');
+  const pad = (4 - (base64.length % 4)) % 4;
+  const binary = atob(base64 + '='.repeat(pad));
   const out = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
   return out;
@@ -65,6 +72,7 @@ export async function signMessage(env: Env, payload: string): Promise<string> {
 }
 
 export async function verifyMessage(env: Env, payload: string, signature: string): Promise<boolean> {
+  if (!hasSigningSecret(env)) return false;
   if (!/^[\w-]{43}$/.test(signature)) return false;
   try {
     const bytes = fromBase64Url(signature);
@@ -92,17 +100,19 @@ export async function linkValid(
   now: number,
   maxWindowSeconds = MANIFEST_LINK_SECONDS,
 ): Promise<boolean> {
+  if (!hasSigningSecret(env)) return false;
   const expires = url.searchParams.get('expires') ?? '';
   const sig = url.searchParams.get('signature') ?? '';
   if (!/^\d{1,12}$/.test(expires)) return false;
   const seconds = Math.floor(now / 1000);
   const exp = Number(expires);
-  if (exp <= seconds || exp > seconds + maxWindowSeconds) return false;
+  if (exp <= seconds || exp > seconds + maxWindowSeconds + CLOCK_SKEW_LEEWAY_SECONDS) return false;
   return verifyMessage(env, `${url.pathname}\n${expires}`, sig);
 }
 
 export async function hasValidSession(env: Env, request: Request, now: number): Promise<boolean> {
   if (!env.OTA_PASSWORD) return true;
+  if (!hasSigningSecret(env)) return false;
   const cookieHeader = request.headers.get('Cookie') ?? '';
   const match = /(?:^|;\s*)ota_session=([^;]+)/.exec(cookieHeader);
   if (!match) return false;
@@ -126,15 +136,27 @@ export function clearSessionCookie(secure: boolean): string {
   return `ota_session=; Path=/; HttpOnly${secureFlag}; SameSite=Lax; Max-Age=0`;
 }
 
-export async function hasValidPublishToken(env: Env, request: Request): Promise<'ok' | 'unconfigured' | 'unauthorized'> {
-  if (!env.OTA_PUBLISH_TOKEN || env.OTA_PUBLISH_TOKEN.trim().length === 0) {
+export async function hasValidPublishToken(
+  env: Env,
+  request: Request,
+): Promise<'ok' | 'unconfigured' | 'unauthorized'> {
+  const expected = env.OTA_PUBLISH_TOKEN?.trim();
+  if (!expected) {
     return 'unconfigured';
   }
   const auth = request.headers.get('Authorization') ?? '';
   const match = /^Bearer\s+(.+)$/i.exec(auth);
   if (!match) return 'unauthorized';
-  const valid = await timingSafeEqualString(match[1].trim(), env.OTA_PUBLISH_TOKEN);
+  const valid = await timingSafeEqualString(match[1].trim(), expected);
   return valid ? 'ok' : 'unauthorized';
+}
+
+export function isSameOriginPost(request: Request, expectedOrigin: string): boolean {
+  const secFetchSite = request.headers.get('Sec-Fetch-Site');
+  if (secFetchSite === 'cross-site') return false;
+  const reqOrigin = request.headers.get('Origin');
+  if (reqOrigin && reqOrigin !== expectedOrigin) return false;
+  return true;
 }
 
 export function generateBuildId(now = Date.now()): string {

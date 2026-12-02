@@ -18,6 +18,33 @@ export interface ProjectConfig {
   team?: string;
 }
 
+export function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
+export function validateServerUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error(`Invalid OTA server URL: "${rawUrl}".`);
+  }
+  if (parsed.protocol === 'https:') {
+    return parsed.toString().replace(/\/+$/, '');
+  }
+  if (parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname)) {
+    return parsed.toString().replace(/\/+$/, '');
+  }
+  throw new Error(
+    `Refusing to send publish tokens over plaintext HTTP to "${parsed.hostname}". Use https:// (http:// is only allowed for localhost/127.0.0.1).`,
+  );
+}
+
 export function getUserConfigPath(): string {
   if (process.env.OTA_CONFIG_PATH) {
     return resolve(process.env.OTA_CONFIG_PATH);
@@ -31,9 +58,12 @@ export function readUserConfig(): UserConfig {
   if (!existsSync(filePath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? (parsed as UserConfig) : {};
-  } catch {
-    return {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected a JSON object');
+    }
+    return parsed as UserConfig;
+  } catch (err) {
+    throw new Error(`Failed to parse ${filePath}: ${(err as Error).message}`);
   }
 }
 
@@ -41,7 +71,7 @@ export function writeUserConfig(config: UserConfig): string {
   const filePath = getUserConfigPath();
   mkdirSync(dirname(filePath), { recursive: true, mode: 0o700 });
   const cleaned: UserConfig = {};
-  if (config.url) cleaned.url = config.url.replace(/\/+$/, '');
+  if (config.url) cleaned.url = validateServerUrl(config.url);
   if (config.token) cleaned.token = config.token;
   if (config.team) cleaned.team = config.team;
   writeFileSync(filePath, `${JSON.stringify(cleaned, null, 2)}\n`, { mode: 0o600 });
@@ -62,7 +92,10 @@ export function readProjectConfig(cwd = process.cwd()): ProjectConfig {
   if (!existsSync(filePath)) return {};
   try {
     const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? (parsed as ProjectConfig) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected a JSON object');
+    }
+    return parsed as ProjectConfig;
   } catch (err) {
     throw new Error(`Failed to parse ${filePath}: ${(err as Error).message}`);
   }
@@ -89,7 +122,10 @@ export function findTeamFromXcconfig(cwd = process.cwd()): string | undefined {
   return undefined;
 }
 
-export function resolveServerConfig(flags: { url?: string; token?: string; team?: string }, cwd = process.cwd()): {
+export function resolveServerConfig(
+  flags: { url?: string; token?: string; team?: string },
+  cwd = process.cwd(),
+): {
   url?: string;
   token?: string;
   team?: string;

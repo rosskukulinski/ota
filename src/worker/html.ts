@@ -1,6 +1,16 @@
 import { type AppDirectoryEntry, type AppLatestResponse, formatBytes } from '../shared/types.js';
 import { escapeXml as esc } from './plist.js';
 
+export const HTML_SECURITY_HEADERS: Record<string, string> = {
+  'Content-Type': 'text/html; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'X-Frame-Options': 'DENY',
+  'Content-Security-Policy': "frame-ancestors 'none'",
+  'X-Robots-Tag': 'noindex, nofollow',
+};
+
 function slugHue(slug: string): number {
   let hash = 0;
   for (let i = 0; i < slug.length; i++) {
@@ -14,12 +24,13 @@ function renderBadge(title: string, slug: string, iconUrl?: string, size: 'sm' |
   if (iconUrl) {
     return `<img class="${cls}" src="${esc(iconUrl)}" alt="${esc(title)} icon" />`;
   }
-  const letter = (title.trim()[0] ?? slug[0] ?? 'A').toUpperCase();
+  const firstChar = Array.from(title.trim())[0] ?? Array.from(slug)[0] ?? 'A';
+  const letter = firstChar.toUpperCase();
   const hue = slugHue(slug);
   return `<div class="${cls} app-monogram" style="--hue:${hue}" aria-hidden="true">${esc(letter)}</div>`;
 }
 
-function layout(title: string, body: string, maxWidth = 460): Response {
+function layout(title: string, body: string, maxWidth = 460, status = 200): Response {
   return new Response(
     `<!doctype html>
 <html lang="en">
@@ -257,7 +268,7 @@ function layout(title: string, body: string, maxWidth = 460): Response {
   </script>
 </body>
 </html>`,
-    { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
+    { status, headers: HTML_SECURITY_HEADERS },
   );
 }
 
@@ -369,16 +380,23 @@ export function renderAppPage(
         After tapping Install, return to your Home Screen to watch it download.
       </p>
       <script>
+        const loadedAt = Date.now();
         document.addEventListener('visibilitychange', () => {
-          if (document.visibilityState === 'visible') location.reload();
+          if (document.visibilityState === 'visible' && Date.now() - loadedAt > 60000) {
+            location.reload();
+          }
         });
       </script>
     </main>`,
   );
 }
 
-export function renderLoginPage(siteTitle: string, nextPath: string, error = ''): Response {
-  const safeNext = nextPath.startsWith('/') && !nextPath.startsWith('//') ? nextPath : '/';
+export function renderLoginPage(
+  siteTitle: string,
+  nextPath: string,
+  error = '',
+  status = 200,
+): Response {
   return layout(
     `Sign in · ${siteTitle}`,
     `<main class="card center">
@@ -386,17 +404,19 @@ export function renderLoginPage(siteTitle: string, nextPath: string, error = '')
       <p class="sub">Enter the install password to continue.</p>
       ${error ? `<p class="error">${esc(error)}</p>` : ''}
       <form method="POST" action="/login">
-        <input type="hidden" name="next" value="${esc(safeNext)}" />
+        <input type="hidden" name="next" value="${esc(nextPath)}" />
         <input type="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus />
         <button class="btn" type="submit">Unlock</button>
       </form>
     </main>`,
+    460,
+    status,
   );
 }
 
 export function renderNotFoundPage(siteTitle: string, message = 'Page not found.'): Response {
   return new Response(
     `<!doctype html><html lang="en"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>Not found · ${esc(siteTitle)}</title><style>body{margin:0;min-height:100svh;display:grid;place-items:center;background:#090d19;color:#f3f6ff;font-family:-apple-system,system-ui,sans-serif;text-align:center;padding:24px}a{color:#82a8ff}</style></head><body><div><h1>Not found</h1><p>${esc(message)}</p><p><a href="/">Back to all apps</a></p></div></body></html>`,
-    { status: 404, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } },
+    { status: 404, headers: HTML_SECURITY_HEADERS },
   );
 }

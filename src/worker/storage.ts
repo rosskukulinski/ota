@@ -1,11 +1,14 @@
 import {
   BUILD_ID_PATTERN,
+  buildIdToTimestampMs,
   type BuildInfo,
   isValidSlug,
   parseBuildInfo,
 } from '../shared/types.js';
 
 export const DEFAULT_KEEP_BUILDS = 5;
+export const R2_DELETE_BATCH_SIZE = 1000;
+export const STALE_UPLOAD_GRACE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 const APP_BUILD_KEY_RE = new RegExp(
   String.raw`^apps/([a-z0-9][a-z0-9_-]{0,62})/builds/(${BUILD_ID_PATTERN.source.slice(1, -1)})/(build\.json|app\.ipa|icon\.png)$`,
@@ -34,6 +37,16 @@ export interface StoredBuildEntry {
   keys: string[];
   bytes: number | null; // non-null only when both app.ipa AND build.json exist
   hasIconObject: boolean;
+}
+
+export async function deleteKeysBatched(bucket: R2Bucket, keys: string[]): Promise<void> {
+  for (let i = 0; i < keys.length; i += R2_DELETE_BATCH_SIZE) {
+    await bucket.delete(keys.slice(i, i + R2_DELETE_BATCH_SIZE));
+  }
+}
+
+export async function isBuildPublished(bucket: R2Bucket, slug: string, id: string): Promise<boolean> {
+  return (await bucket.head(buildJsonKey(slug, id))) !== null;
 }
 
 export async function readBuildInfo(bucket: R2Bucket, slug: string, id: string): Promise<BuildInfo | null> {
@@ -134,17 +147,34 @@ export async function pruneAppBuilds(
   bucket: R2Bucket,
   slug: string,
   keepCount: number,
+  now = Date.now(),
   preloaded?: Map<string, StoredBuildEntry>,
 ): Promise<number> {
   const builds = preloaded ?? (await listAppBuilds(bucket, slug));
   const whole = sortedCompleteBuildIds(builds);
-  const oldestKept = whole[keepCount - 1];
-  if (!oldestKept) return 0;
+  const keptComplete = new Set(whole.slice(0, keepCount));
 
-  const toDeleteIds = [...builds.keys()].filter((id) => id < oldestKept);
+  const staleCutoff = now - STALE_UPLOAD_GRACE_MS;
+  const toDeleteIds: string[] = [];
+
+  for (const [id, entry] of builds) {
+    if (entry.bytes !== null) {
+      // Completed build: delete if outside the newest `keepCount`
+      if (!keptComplete.has(id)) {
+        toDeleteIds.push(id);
+      }
+    } else {
+      // Incomplete upload: only prune once older than the grace window so active uploads are safe
+      const ts = buildIdToTimestampMs(id);
+      if (Number.isFinite(ts) && ts < staleCutoff) {
+        toDeleteIds.push(id);
+      }
+    }
+  }
+
   const oldKeys = toDeleteIds.flatMap((id) => builds.get(id)?.keys ?? []);
   if (oldKeys.length > 0) {
-    await bucket.delete(oldKeys);
+    await deleteKeysBatched(bucket, oldKeys);
   }
   return toDeleteIds.length;
 }
@@ -154,7 +184,7 @@ export async function deleteBuildObjects(bucket: R2Bucket, slug: string, id: str
   const existing = await Promise.all(keys.map((k) => bucket.head(k)));
   const foundKeys = keys.filter((_, i) => existing[i] !== null);
   if (foundKeys.length === 0) return false;
-  await bucket.delete(foundKeys);
+  await deleteKeysBatched(bucket, foundKeys);
   return true;
 }
 
@@ -170,9 +200,6 @@ export async function deleteAppObjects(bucket: R2Bucket, slug: string): Promise<
   } while (cursor);
 
   if (keys.length === 0) return 0;
-  // R2 delete accepts up to 1000 keys per call
-  for (let i = 0; i < keys.length; i += 1000) {
-    await bucket.delete(keys.slice(i, i + 1000));
-  }
+  await deleteKeysBatched(bucket, keys);
   return keys.length;
 }

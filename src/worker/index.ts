@@ -6,18 +6,22 @@ import {
   type CompleteUploadRequest,
   type CompleteUploadResponse,
   type InitUploadResponse,
+  isPngBytes,
   isValidBuildId,
   isValidSlug,
   parseBuildInfo,
+  type UploadPartResult,
 } from '../shared/types.js';
 import {
   clearSessionCookie,
   type Env,
   generateBuildId,
+  hasSigningSecret,
   hasValidPublishToken,
   hasValidSession,
   ICON_LINK_SECONDS,
   IPA_LINK_SECONDS,
+  isSameOriginPost,
   linkValid,
   makeSessionCookie,
   MANIFEST_LINK_SECONDS,
@@ -37,6 +41,7 @@ import {
   deleteBuildObjects,
   iconKey,
   ipaKey,
+  isBuildPublished,
   keepBuildsLimit,
   listAllApps,
   listAppBuilds,
@@ -53,6 +58,7 @@ const DOWNLOAD_PATH_RE = new RegExp(
 );
 const API_APP_LATEST_RE = new RegExp(String.raw`^/api/apps/(${SLUG_SOURCE})/latest$`);
 
+const PUBLISH_LATEST_RE = new RegExp(String.raw`^/api/publish/apps/(${SLUG_SOURCE})/latest$`);
 const PUBLISH_INIT_RE = new RegExp(String.raw`^/api/publish/apps/(${SLUG_SOURCE})/uploads$`);
 const PUBLISH_IPA_RE = new RegExp(
   String.raw`^/api/publish/apps/(${SLUG_SOURCE})/uploads/(${BUILD_ID_SOURCE})/ipa$`,
@@ -77,16 +83,200 @@ const PUBLISH_DELETE_APP_RE = new RegExp(String.raw`^/api/publish/apps/(${SLUG_S
 const APP_PAGE_RE = new RegExp(String.raw`^/(${SLUG_SOURCE})(?:/install)?/?$`);
 
 const MAX_ICON_BYTES = 2 * 1024 * 1024; // 2 MB
+const MAX_JSON_BYTES = 64 * 1024; // 64 KB
+const MAX_FORM_BYTES = 8 * 1024; // 8 KB
+const MAX_UPLOAD_BODY_BYTES = 95 * 1024 * 1024; // Below Cloudflare Workers 100 MB request cap
+const MAX_BUFFERED_FALLBACK_BYTES = 50 * 1024 * 1024; // Cap when Content-Length is absent
+
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
+    headers: {
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    },
   });
 }
 
-function buildDownloadPath(slug: string, id: string, file: 'manifest.plist' | 'app.ipa' | 'icon.png'): string {
+function buildDownloadPath(
+  slug: string,
+  id: string,
+  file: 'manifest.plist' | 'app.ipa' | 'icon.png',
+): string {
   return `/api/apps/${slug}/builds/${id}/${file}`;
+}
+
+export function sanitizeNextPath(raw: string | null | undefined): string {
+  if (!raw || raw === '/') return '/';
+  // Reject backslashes, whitespace, and control chars that browsers normalize
+  if (/[\\\s\x00-\x1f\x7f]/.test(raw)) return '/';
+  const match = APP_PAGE_RE.exec(raw);
+  if (!match || !isValidSlug(match[1])) return '/';
+  return raw;
+}
+
+function parseContentLength(request: Request): number | null {
+  const header = request.headers.get('Content-Length');
+  if (header === null) return null;
+  if (!/^\d+$/.test(header.trim())) {
+    throw new ApiError(400, 'Invalid Content-Length header.');
+  }
+  const value = Number.parseInt(header.trim(), 10);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new ApiError(400, 'Invalid Content-Length header.');
+  }
+  return value;
+}
+
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array<ArrayBuffer>> {
+  const cl = parseContentLength(request);
+  if (cl !== null && cl > maxBytes) {
+    throw new ApiError(413, `Request body exceeds limit of ${maxBytes} bytes.`);
+  }
+  if (!request.body) return new Uint8Array(new ArrayBuffer(0));
+
+  const reader = request.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const chunk = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new ApiError(413, `Request body exceeds limit of ${maxBytes} bytes.`);
+      }
+      chunks.push(chunk);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(new ArrayBuffer(total));
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+async function readBoundedJson(request: Request): Promise<unknown> {
+  const bytes = await readBoundedBytes(request, MAX_JSON_BYTES);
+  if (bytes.byteLength === 0) return {};
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new ApiError(400, 'Invalid JSON body.');
+  }
+}
+
+/**
+ * Writes an upload request body into R2 while satisfying R2's known-length requirement on
+ * production Cloudflare Workers (which throws 1101 on raw unknown-length `request.body` streams).
+ *
+ * When `Content-Length` is present and `FixedLengthStream` is available (Workers runtime),
+ * streams directly with O(1) memory. Otherwise buffers up to `MAX_BUFFERED_FALLBACK_BYTES`.
+ */
+async function streamUploadToR2<T>(
+  request: Request,
+  write: (body: ReadableStream | Uint8Array<ArrayBuffer>) => Promise<T>,
+): Promise<T> {
+  if (!request.body) {
+    throw new ApiError(400, 'Missing upload body.');
+  }
+
+  const cl = parseContentLength(request);
+  if (cl !== null) {
+    if (cl === 0) throw new ApiError(400, 'Upload body must not be empty.');
+    if (cl > MAX_UPLOAD_BODY_BYTES) {
+      throw new ApiError(413, `Upload exceeds single-request limit of ${MAX_UPLOAD_BODY_BYTES} bytes.`);
+    }
+  }
+
+  if (cl !== null && typeof FixedLengthStream === 'function') {
+    const fixed = new FixedLengthStream(cl);
+    const pipePromise = request.body.pipeTo(fixed.writable).catch((err) => {
+      throw new ApiError(400, `Upload stream failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+    const writePromise = write(fixed.readable);
+    const [result] = await Promise.all([writePromise, pipePromise]);
+    return result;
+  }
+
+  const bytes = await readBoundedBytes(request, MAX_BUFFERED_FALLBACK_BYTES);
+  if (bytes.byteLength === 0) {
+    throw new ApiError(400, 'Upload body must not be empty.');
+  }
+  return write(bytes);
+}
+
+interface ByteRange {
+  start: number;
+  end: number;
+}
+
+function parseSingleByteRange(header: string, totalSize: number): ByteRange | 'invalid' | 'unsatisfiable' {
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!match) return 'invalid';
+  const [, startStr, endStr] = match;
+  if (!startStr && !endStr) return 'invalid';
+  if (totalSize <= 0) return 'unsatisfiable';
+
+  if (!startStr) {
+    // Suffix range: bytes=-N
+    const suffix = Number.parseInt(endStr, 10);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return 'unsatisfiable';
+    const start = Math.max(0, totalSize - suffix);
+    return { start, end: totalSize - 1 };
+  }
+
+  const start = Number.parseInt(startStr, 10);
+  if (!Number.isSafeInteger(start) || start >= totalSize) return 'unsatisfiable';
+
+  if (!endStr) {
+    return { start, end: totalSize - 1 };
+  }
+
+  const end = Number.parseInt(endStr, 10);
+  if (!Number.isSafeInteger(end) || end < start) return 'invalid';
+  return { start, end: Math.min(end, totalSize - 1) };
+}
+
+function validateParts(raw: unknown): UploadPartResult[] | null {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10000) return null;
+  const parts: UploadPartResult[] = [];
+  const seen = new Set<number>();
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') return null;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.partNumber !== 'number' ||
+      !Number.isInteger(rec.partNumber) ||
+      rec.partNumber < 1 ||
+      rec.partNumber > 10000 ||
+      seen.has(rec.partNumber) ||
+      typeof rec.etag !== 'string' ||
+      rec.etag.trim().length === 0
+    ) {
+      return null;
+    }
+    seen.add(rec.partNumber);
+    parts.push({ partNumber: rec.partNumber, etag: rec.etag });
+  }
+  return parts;
 }
 
 async function resolveAppLatest(
@@ -98,44 +288,39 @@ async function resolveAppLatest(
   const keepCount = keepBuildsLimit(env.KEEP_BUILDS);
   const builds = await listAppBuilds(env.APP_BUILDS, slug);
   const whole = sortedCompleteBuildIds(builds);
+  const candidateIds = whole.slice(0, keepCount);
 
-  const resolved: Array<{
-    id: string;
-    info: NonNullable<Awaited<ReturnType<typeof readBuildInfo>>>;
-    bytes: number;
-    hasIcon: boolean;
-    installUrl: string;
-    iconUrl?: string;
-  }> = [];
+  const loaded = await Promise.all(
+    candidateIds.map(async (id) => {
+      const info = await readBuildInfo(env.APP_BUILDS, slug, id);
+      if (!info) return null;
+      const entry = builds.get(id);
+      if (!entry || entry.bytes === null) return null;
 
-  for (const id of whole.slice(0, keepCount)) {
-    const info = await readBuildInfo(env.APP_BUILDS, slug, id);
-    if (!info) continue;
-    const entry = builds.get(id);
-    if (!entry || entry.bytes === null) continue;
+      const manifestUrl = await signedLink(
+        env,
+        origin,
+        buildDownloadPath(slug, id, 'manifest.plist'),
+        MANIFEST_LINK_SECONDS,
+        now,
+      );
+      const hasIcon = Boolean(info.hasIcon && entry.hasIconObject);
+      const iconUrl = hasIcon
+        ? await signedLink(env, origin, buildDownloadPath(slug, id, 'icon.png'), ICON_LINK_SECONDS, now)
+        : undefined;
 
-    const manifestUrl = await signedLink(
-      env,
-      origin,
-      buildDownloadPath(slug, id, 'manifest.plist'),
-      MANIFEST_LINK_SECONDS,
-      now,
-    );
-    const hasIcon = Boolean(info.hasIcon && entry.hasIconObject);
-    const iconUrl = hasIcon
-      ? await signedLink(env, origin, buildDownloadPath(slug, id, 'icon.png'), ICON_LINK_SECONDS, now)
-      : undefined;
+      return {
+        id,
+        info,
+        bytes: entry.bytes,
+        hasIcon,
+        installUrl: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
+        iconUrl,
+      };
+    }),
+  );
 
-    resolved.push({
-      id,
-      info,
-      bytes: entry.bytes,
-      hasIcon,
-      installUrl: `itms-services://?action=download-manifest&url=${encodeURIComponent(manifestUrl)}`,
-      iconUrl,
-    });
-  }
-
+  const resolved = loaded.filter((item): item is NonNullable<typeof item> => item !== null);
   if (resolved.length === 0) {
     return { app: slug, build: null, recentBuilds: [] };
   }
@@ -171,48 +356,53 @@ async function resolveAppLatest(
 
 async function resolveDirectory(env: Env, origin: string, now: number): Promise<AppDirectoryEntry[]> {
   const allApps = await listAllApps(env.APP_BUILDS);
-  const entries: AppDirectoryEntry[] = [];
+  const resolved = await Promise.all(
+    [...allApps.entries()].map(async ([slug, builds]): Promise<AppDirectoryEntry | null> => {
+      const whole = sortedCompleteBuildIds(builds);
+      for (const id of whole) {
+        const info = await readBuildInfo(env.APP_BUILDS, slug, id);
+        if (!info) continue;
+        const entry = builds.get(id);
+        if (!entry || entry.bytes === null) continue;
+        const hasIcon = Boolean(info.hasIcon && entry.hasIconObject);
+        const iconUrl = hasIcon
+          ? await signedLink(env, origin, buildDownloadPath(slug, id, 'icon.png'), ICON_LINK_SECONDS, now)
+          : undefined;
 
-  for (const [slug, builds] of allApps) {
-    const whole = sortedCompleteBuildIds(builds);
-    if (whole.length === 0) continue;
+        return {
+          app: slug,
+          latest: {
+            id,
+            bundleId: info.bundleId,
+            version: info.version,
+            build: info.build,
+            title: info.title,
+            hasIcon,
+            notes: info.notes,
+            bytes: entry.bytes,
+            uploadedAt: buildIdToIso(id),
+            iconUrl,
+          },
+          buildCount: whole.length,
+          pageUrl: `${origin}/${slug}`,
+        };
+      }
+      return null;
+    }),
+  );
 
-    for (const id of whole) {
-      const info = await readBuildInfo(env.APP_BUILDS, slug, id);
-      if (!info) continue;
-      const entry = builds.get(id);
-      if (!entry || entry.bytes === null) continue;
-      const hasIcon = Boolean(info.hasIcon && entry.hasIconObject);
-      const iconUrl = hasIcon
-        ? await signedLink(env, origin, buildDownloadPath(slug, id, 'icon.png'), ICON_LINK_SECONDS, now)
-        : undefined;
-
-      entries.push({
-        app: slug,
-        latest: {
-          id,
-          bundleId: info.bundleId,
-          version: info.version,
-          build: info.build,
-          title: info.title,
-          hasIcon,
-          notes: info.notes,
-          bytes: entry.bytes,
-          uploadedAt: buildIdToIso(id),
-          iconUrl,
-        },
-        buildCount: whole.length,
-        pageUrl: `${origin}/${slug}`,
-      });
-      break;
-    }
-  }
-
+  const entries = resolved.filter((e): e is AppDirectoryEntry => e !== null);
   entries.sort((a, b) => b.latest.id.localeCompare(a.latest.id));
   return entries;
 }
 
-async function handleDownload(request: Request, env: Env, url: URL, origin: string, now: number): Promise<Response> {
+async function handleDownload(
+  request: Request,
+  env: Env,
+  url: URL,
+  origin: string,
+  now: number,
+): Promise<Response> {
   const match = DOWNLOAD_PATH_RE.exec(url.pathname);
   if (!match) return new Response('Not found.', { status: 404 });
   if (!['GET', 'HEAD'].includes(request.method)) {
@@ -224,7 +414,12 @@ async function handleDownload(request: Request, env: Env, url: URL, origin: stri
     return new Response('Not found.', { status: 404 });
   }
 
-  const maxWindow = file === 'app.ipa' ? IPA_LINK_SECONDS : MANIFEST_LINK_SECONDS;
+  const maxWindow =
+    file === 'app.ipa'
+      ? IPA_LINK_SECONDS
+      : file === 'icon.png'
+        ? ICON_LINK_SECONDS
+        : MANIFEST_LINK_SECONDS;
   if (!(await linkValid(env, url, now, maxWindow))) {
     return new Response('This install link is invalid or has expired. Reload the install page.', {
       status: 403,
@@ -239,31 +434,77 @@ async function handleDownload(request: Request, env: Env, url: URL, origin: stri
     const iconUrl = info.hasIcon
       ? await signedLink(env, origin, buildDownloadPath(slug, id, 'icon.png'), ICON_LINK_SECONDS, now)
       : undefined;
+    const xml = manifestPlist(info, ipaUrl, iconUrl);
+    const byteLength = new TextEncoder().encode(xml).byteLength;
 
-    return new Response(request.method === 'HEAD' ? null : manifestPlist(info, ipaUrl, iconUrl), {
-      headers: { 'Content-Type': 'text/xml; charset=utf-8', 'Cache-Control': 'no-store' },
+    return new Response(request.method === 'HEAD' ? null : xml, {
+      headers: {
+        'Content-Type': 'text/xml; charset=utf-8',
+        'Content-Length': String(byteLength),
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
   }
 
   const objectKey = file === 'app.ipa' ? ipaKey(slug, id) : iconKey(slug, id);
   const contentType = file === 'app.ipa' ? 'application/octet-stream' : 'image/png';
-  const headers: Record<string, string> = {
+  const baseHeaders: Record<string, string> = {
     'Content-Type': contentType,
     'Cache-Control': file === 'icon.png' ? 'private, max-age=300' : 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    ...(file === 'app.ipa' ? { 'Accept-Ranges': 'bytes' } : {}),
   };
 
   if (request.method === 'HEAD') {
     const head = await env.APP_BUILDS.head(objectKey);
     if (!head) return new Response('Not found.', { status: 404 });
-    return new Response(null, { headers: { ...headers, 'Content-Length': String(head.size) } });
+    return new Response(null, {
+      headers: { ...baseHeaders, 'Content-Length': String(head.size), ETag: head.httpEtag },
+    });
+  }
+
+  const rangeHeader = file === 'app.ipa' ? request.headers.get('Range') : null;
+  if (rangeHeader) {
+    const head = await env.APP_BUILDS.head(objectKey);
+    if (!head) return new Response('Not found.', { status: 404 });
+
+    const parsedRange = parseSingleByteRange(rangeHeader, head.size);
+    if (parsedRange === 'unsatisfiable') {
+      return new Response('Range Not Satisfiable.', {
+        status: 416,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes */${head.size}`,
+        },
+      });
+    }
+    if (parsedRange !== 'invalid') {
+      const length = parsedRange.end - parsedRange.start + 1;
+      const stored = await env.APP_BUILDS.get(objectKey, {
+        range: { offset: parsedRange.start, length },
+      });
+      if (!stored) return new Response('Not found.', { status: 404 });
+      return new Response(stored.body, {
+        status: 206,
+        headers: {
+          ...baseHeaders,
+          'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${head.size}`,
+          'Content-Length': String(length),
+          ETag: stored.httpEtag,
+        },
+      });
+    }
   }
 
   const stored = await env.APP_BUILDS.get(objectKey);
   if (!stored) return new Response('Not found.', { status: 404 });
-  return new Response(stored.body, { headers: { ...headers, 'Content-Length': String(stored.size) } });
+  return new Response(stored.body, {
+    headers: { ...baseHeaders, 'Content-Length': String(stored.size), ETag: stored.httpEtag },
+  });
 }
 
-async function handlePublishApi(
+async function handlePublishApiInner(
   request: Request,
   env: Env,
   url: URL,
@@ -288,7 +529,7 @@ async function handlePublishApi(
   }
 
   // GET /api/publish/apps/:slug/latest
-  const latestMatch = new RegExp(String.raw`^/api/publish/apps/(${SLUG_SOURCE})/latest$`).exec(url.pathname);
+  const latestMatch = PUBLISH_LATEST_RE.exec(url.pathname);
   if (latestMatch && request.method === 'GET') {
     const slug = latestMatch[1];
     if (!isValidSlug(slug)) return jsonResponse({ error: 'Invalid app slug.' }, 400);
@@ -305,12 +546,8 @@ async function handlePublishApi(
     let multipart = false;
     const ct = request.headers.get('Content-Type') ?? '';
     if (ct.includes('application/json')) {
-      try {
-        const body = (await request.json()) as { multipart?: boolean };
-        multipart = Boolean(body?.multipart);
-      } catch {
-        return jsonResponse({ error: 'Invalid JSON body.' }, 400);
-      }
+      const body = (await readBoundedJson(request)) as { multipart?: boolean };
+      multipart = Boolean(body?.multipart);
     }
 
     const buildId = generateBuildId(now);
@@ -331,12 +568,15 @@ async function handlePublishApi(
     if (!isValidSlug(slug) || !isValidBuildId(buildId)) {
       return jsonResponse({ error: 'Invalid app slug or build id.' }, 400);
     }
-    if (!request.body) {
-      return jsonResponse({ error: 'Missing IPA body.' }, 400);
+    if (await isBuildPublished(env.APP_BUILDS, slug, buildId)) {
+      return jsonResponse({ error: 'Build is already published and immutable.' }, 409);
     }
-    const obj = await env.APP_BUILDS.put(ipaKey(slug, buildId), request.body, {
-      httpMetadata: { contentType: 'application/octet-stream' },
-    });
+
+    const obj = await streamUploadToR2(request, (body) =>
+      env.APP_BUILDS.put(ipaKey(slug, buildId), body, {
+        httpMetadata: { contentType: 'application/octet-stream' },
+      }),
+    );
     return jsonResponse({ ok: true, bytes: obj?.size ?? 0 });
   }
 
@@ -349,11 +589,12 @@ async function handlePublishApi(
     if (!isValidSlug(slug) || !isValidBuildId(buildId) || !uploadId || partNumber < 1 || partNumber > 10000) {
       return jsonResponse({ error: 'Invalid multipart upload parameters.' }, 400);
     }
-    if (!request.body) {
-      return jsonResponse({ error: 'Missing part body.' }, 400);
+    if (await isBuildPublished(env.APP_BUILDS, slug, buildId)) {
+      return jsonResponse({ error: 'Build is already published and immutable.' }, 409);
     }
+
     const upload = env.APP_BUILDS.resumeMultipartUpload(ipaKey(slug, buildId), uploadId);
-    const uploaded = await upload.uploadPart(partNumber, request.body);
+    const uploaded = await streamUploadToR2(request, (body) => upload.uploadPart(partNumber, body));
     return jsonResponse({ partNumber: uploaded.partNumber, etag: uploaded.etag });
   }
 
@@ -364,9 +605,16 @@ async function handlePublishApi(
     if (!isValidSlug(slug) || !isValidBuildId(buildId)) {
       return jsonResponse({ error: 'Invalid app slug or build id.' }, 400);
     }
-    const bytes = new Uint8Array(await request.arrayBuffer());
-    if (bytes.byteLength === 0 || bytes.byteLength > MAX_ICON_BYTES) {
-      return jsonResponse({ error: 'Icon must be between 1 byte and 2 MB.' }, 400);
+    if (await isBuildPublished(env.APP_BUILDS, slug, buildId)) {
+      return jsonResponse({ error: 'Build is already published and immutable.' }, 409);
+    }
+
+    const bytes = await readBoundedBytes(request, MAX_ICON_BYTES);
+    if (bytes.byteLength === 0) {
+      return jsonResponse({ error: 'Icon must not be empty.' }, 400);
+    }
+    if (!isPngBytes(bytes)) {
+      return jsonResponse({ error: 'Icon must be a valid PNG image.' }, 400);
     }
     await env.APP_BUILDS.put(iconKey(slug, buildId), bytes, {
       httpMetadata: { contentType: 'image/png' },
@@ -381,14 +629,11 @@ async function handlePublishApi(
     if (!isValidSlug(slug) || !isValidBuildId(buildId)) {
       return jsonResponse({ error: 'Invalid app slug or build id.' }, 400);
     }
-
-    let payload: CompleteUploadRequest;
-    try {
-      payload = (await request.json()) as CompleteUploadRequest;
-    } catch {
-      return jsonResponse({ error: 'Invalid JSON body.' }, 400);
+    if (await isBuildPublished(env.APP_BUILDS, slug, buildId)) {
+      return jsonResponse({ error: 'Build is already published and immutable.' }, 409);
     }
 
+    const payload = (await readBoundedJson(request)) as CompleteUploadRequest;
     const info = parseBuildInfo(payload);
     if (!info) {
       return jsonResponse(
@@ -397,17 +642,28 @@ async function handlePublishApi(
       );
     }
 
-    if (payload.uploadId) {
-      if (!Array.isArray(payload.parts) || payload.parts.length === 0) {
-        return jsonResponse({ error: 'Multipart completion requires parts.' }, 400);
+    if (payload.uploadId !== undefined) {
+      if (typeof payload.uploadId !== 'string' || payload.uploadId.trim().length === 0) {
+        return jsonResponse({ error: 'Invalid uploadId.' }, 400);
+      }
+      const parts = validateParts(payload.parts);
+      if (!parts) {
+        return jsonResponse({ error: 'Multipart completion requires valid parts ({ partNumber, etag }[]).' }, 400);
       }
       const upload = env.APP_BUILDS.resumeMultipartUpload(ipaKey(slug, buildId), payload.uploadId);
-      await upload.complete(payload.parts);
+      try {
+        await upload.complete(parts);
+      } catch (err) {
+        return jsonResponse(
+          { error: `Failed to complete multipart upload: ${err instanceof Error ? err.message : String(err)}` },
+          400,
+        );
+      }
     }
 
     const ipaHead = await env.APP_BUILDS.head(ipaKey(slug, buildId));
-    if (!ipaHead) {
-      return jsonResponse({ error: 'IPA object not found for this build.' }, 400);
+    if (!ipaHead || ipaHead.size === 0) {
+      return jsonResponse({ error: 'Non-empty IPA object not found for this build.' }, 400);
     }
 
     const iconHead = await env.APP_BUILDS.head(iconKey(slug, buildId));
@@ -418,8 +674,14 @@ async function handlePublishApi(
       httpMetadata: { contentType: 'application/json' },
     });
 
-    const keepCount = keepBuildsLimit(env.KEEP_BUILDS);
-    const prunedBuilds = await pruneAppBuilds(env.APP_BUILDS, slug, keepCount);
+    // Best-effort pruning: never fail completion once build.json is committed.
+    let prunedBuilds = 0;
+    try {
+      const keepCount = keepBuildsLimit(env.KEEP_BUILDS);
+      prunedBuilds = await pruneAppBuilds(env.APP_BUILDS, slug, keepCount, now);
+    } catch {
+      prunedBuilds = 0;
+    }
 
     const manifestUrl = await signedLink(
       env,
@@ -448,12 +710,15 @@ async function handlePublishApi(
     return jsonResponse(response, 201);
   }
 
-  // DELETE /api/publish/apps/:slug/uploads/:buildId
+  // DELETE /api/publish/apps/:slug/uploads/:buildId (abort unpublished upload only)
   const abortMatch = PUBLISH_ABORT_RE.exec(url.pathname);
   if (abortMatch && request.method === 'DELETE') {
     const [, slug, buildId] = abortMatch;
     if (!isValidSlug(slug) || !isValidBuildId(buildId)) {
       return jsonResponse({ error: 'Invalid app slug or build id.' }, 400);
+    }
+    if (await isBuildPublished(env.APP_BUILDS, slug, buildId)) {
+      return jsonResponse({ error: 'Cannot abort a build that is already published.' }, 409);
     }
     const uploadId = url.searchParams.get('uploadId');
     if (uploadId) {
@@ -492,10 +757,28 @@ async function handlePublishApi(
   return jsonResponse({ error: 'Not found.' }, 404);
 }
 
+async function handlePublishApi(
+  request: Request,
+  env: Env,
+  url: URL,
+  origin: string,
+  now: number,
+): Promise<Response> {
+  try {
+    return await handlePublishApiInner(request, env, url, origin, now);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      return jsonResponse({ error: err.message }, err.status);
+    }
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    return jsonResponse({ error: message }, 500);
+  }
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
-    const origin = (env.PUBLIC_ORIGIN ?? url.origin).replace(/\/$/, '');
+    const origin = (env.PUBLIC_ORIGIN?.trim() || url.origin).replace(/\/+$/, '');
     const siteTitle = env.SITE_TITLE?.trim() || 'OTA Builds';
     const secureCookie = origin.startsWith('https://');
     const now = Date.now();
@@ -514,13 +797,56 @@ export default {
       return handlePublishApi(request, env, url, origin, now);
     }
 
-    // Optional login / logout routes
-    if (url.pathname === '/login' && request.method === 'POST') {
-      const form = await request.formData();
-      const submitted = String(form.get('password') ?? '');
-      const rawNext = String(form.get('next') ?? '/');
-      const nextPath = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/';
+    const hasPassword = Boolean(env.OTA_PASSWORD);
 
+    // Explicit GET /login route
+    if (url.pathname === '/login' && request.method === 'GET') {
+      if (!hasPassword || (await hasValidSession(env, request, now))) {
+        return new Response(null, { status: 303, headers: { Location: '/' } });
+      }
+      return renderLoginPage(siteTitle, '/');
+    }
+
+    // Optional login / logout POST routes
+    if (url.pathname === '/login' && request.method === 'POST') {
+      if (!isSameOriginPost(request, origin)) {
+        return new Response('Cross-origin login requests are not allowed.', { status: 403 });
+      }
+      if (!hasSigningSecret(env)) {
+        return new Response('Server misconfigured: set OTA_PUBLISH_TOKEN or OTA_SIGNING_SECRET.', {
+          status: 503,
+        });
+      }
+
+      let submitted = '';
+      let rawNext = '/';
+      try {
+        const bytes = await readBoundedBytes(request, MAX_FORM_BYTES);
+        const ct = (request.headers.get('Content-Type') ?? '').toLowerCase();
+        if (ct.includes('application/x-www-form-urlencoded')) {
+          const params = new URLSearchParams(new TextDecoder().decode(bytes));
+          submitted = params.get('password') ?? '';
+          rawNext = params.get('next') ?? '/';
+        } else if (ct.includes('multipart/form-data')) {
+          const synthetic = new Request(request.url, {
+            method: 'POST',
+            headers: { 'Content-Type': request.headers.get('Content-Type') ?? '' },
+            body: bytes,
+          });
+          const form = await synthetic.formData();
+          submitted = String(form.get('password') ?? '');
+          rawNext = String(form.get('next') ?? '/');
+        } else {
+          return new Response('Unsupported login content type.', { status: 400 });
+        }
+      } catch (err) {
+        if (err instanceof ApiError) {
+          return new Response(err.message, { status: err.status });
+        }
+        return new Response('Malformed login request.', { status: 400 });
+      }
+
+      const nextPath = sanitizeNextPath(rawNext);
       if (env.OTA_PASSWORD && (await timingSafeEqualString(submitted, env.OTA_PASSWORD))) {
         return new Response(null, {
           status: 303,
@@ -530,10 +856,13 @@ export default {
           },
         });
       }
-      return renderLoginPage(siteTitle, nextPath, 'Incorrect password.');
+      return renderLoginPage(siteTitle, nextPath, 'Incorrect password.', 401);
     }
 
     if (url.pathname === '/logout' && request.method === 'POST') {
+      if (!isSameOriginPost(request, origin)) {
+        return new Response('Cross-origin logout requests are not allowed.', { status: 403 });
+      }
       return new Response(null, {
         status: 303,
         headers: {
@@ -544,12 +873,24 @@ export default {
     }
 
     // Session gate when OTA_PASSWORD is set
-    const hasPassword = Boolean(env.OTA_PASSWORD);
     if (!(await hasValidSession(env, request, now))) {
       if (url.pathname.startsWith('/api/')) {
         return jsonResponse({ error: 'Unauthorized' }, 401);
       }
-      return renderLoginPage(siteTitle, url.pathname);
+      return renderLoginPage(siteTitle, sanitizeNextPath(url.pathname));
+    }
+
+    // Require signing secret before issuing signed links
+    if (!hasSigningSecret(env)) {
+      if (url.pathname.startsWith('/api/')) {
+        return jsonResponse(
+          { error: 'Server misconfigured: set OTA_PUBLISH_TOKEN or OTA_SIGNING_SECRET.' },
+          503,
+        );
+      }
+      return new Response('Server misconfigured: set OTA_PUBLISH_TOKEN or OTA_SIGNING_SECRET.', {
+        status: 503,
+      });
     }
 
     // Web JSON APIs
