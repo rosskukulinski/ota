@@ -438,3 +438,69 @@ test('reserved slugs are rejected and delete endpoints remove builds/apps', asyn
   );
   assert.equal(delApp.status, 200);
 });
+
+test('icons, apple-touch-icon variants, manifest, and robots bypass password gate and HTML advertises icons', async () => {
+  const fetchedPaths: string[] = [];
+  const fakeAssets = {
+    async fetch(input: RequestInfo | URL): Promise<Response> {
+      const reqUrl = typeof input === 'string' ? new URL(input) : input instanceof URL ? input : new URL(input.url);
+      fetchedPaths.push(reqUrl.pathname);
+      if (reqUrl.pathname === '/apple-touch-icon.png' || reqUrl.pathname === '/favicon.png') {
+        return new Response(VALID_PNG, { headers: { 'Content-Type': 'image/png' } });
+      }
+      return new Response('Not found', { status: 404 });
+    },
+  } as unknown as Fetcher;
+
+  const { env } = createTestEnv({
+    OTA_PASSWORD: 'secret-web-password',
+    SITE_TITLE: 'Scott OTA',
+    ASSETS: fakeAssets,
+  });
+
+  // Dynamic web manifest reflects SITE_TITLE even before sign-in
+  const manifestRes = await worker.fetch(new Request('https://ota.example.com/manifest.webmanifest'), env);
+  assert.equal(manifestRes.status, 200);
+  assert.match(manifestRes.headers.get('Content-Type') ?? '', /application\/manifest\+json/);
+  const manifest = (await manifestRes.json()) as { name: string; short_name: string; icons: Array<{ src: string }> };
+  assert.equal(manifest.name, 'Scott OTA');
+  assert.equal(manifest.short_name, 'Scott OTA');
+  assert.ok(manifest.icons.some((i) => i.src === '/icons/icon-192.png'));
+
+  // SVG favicon and robots.txt are served without session cookie
+  const svgRes = await worker.fetch(new Request('https://ota.example.com/favicon.svg'), env);
+  assert.equal(svgRes.status, 200);
+  assert.match(svgRes.headers.get('Content-Type') ?? '', /image\/svg\+xml/);
+  assert.match(await svgRes.text(), /<svg/);
+
+  const robotsRes = await worker.fetch(new Request('https://ota.example.com/robots.txt'), env);
+  assert.equal(robotsRes.status, 200);
+  assert.match(await robotsRes.text(), /Disallow: \//);
+
+  // Apple touch icon sized/precomposed probes resolve to /apple-touch-icon.png
+  const touchRes = await worker.fetch(new Request('https://ota.example.com/apple-touch-icon-120x120.png'), env);
+  assert.equal(touchRes.status, 200);
+  assert.equal(touchRes.headers.get('Content-Type'), 'image/png');
+  assert.ok(fetchedPaths.includes('/apple-touch-icon.png'));
+
+  // Login HTML advertises all favicon, Apple touch icon, manifest, and theme-color tags
+  const loginRes = await worker.fetch(new Request('https://ota.example.com/login'), env);
+  const loginHtml = await loginRes.text();
+  assert.match(loginHtml, /<link rel="manifest" href="\/manifest\.webmanifest"/);
+  assert.match(loginHtml, /<link rel="apple-touch-icon" sizes="180x180" href="\/apple-touch-icon\.png"/);
+  assert.match(loginHtml, /<link rel="icon" type="image\/png" sizes="256x256" href="\/favicon\.png"/);
+  assert.match(loginHtml, /<link rel="icon" type="image\/svg\+xml" href="\/favicon\.svg"/);
+  assert.match(loginHtml, /<link rel="shortcut icon" href="\/favicon\.ico"/);
+  assert.match(loginHtml, /name="theme-color" media="\(prefers-color-scheme: light\)"/);
+  assert.match(loginHtml, /name="theme-color" media="\(prefers-color-scheme: dark\)"/);
+
+  // Reserved slug 'icons' is rejected
+  const badIconsSlug = await worker.fetch(
+    new Request('https://ota.example.com/api/publish/apps/icons/uploads', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${env.OTA_PUBLISH_TOKEN}` },
+    }),
+    env,
+  );
+  assert.equal(badIconsSlug.status, 400);
+});

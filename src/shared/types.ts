@@ -86,6 +86,7 @@ export const RESERVED_SLUGS = new Set([
   'favicon.ico',
   'robots.txt',
   'apple-touch-icon.png',
+  'icons',
   'assets',
   'static',
 ]);

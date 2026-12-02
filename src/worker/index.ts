@@ -29,6 +29,7 @@ import {
   timingSafeEqualString,
 } from './crypto.js';
 import {
+  FAVICON_SVG,
   renderAppPage,
   renderDirectoryPage,
   renderLoginPage,
@@ -81,6 +82,97 @@ const PUBLISH_DELETE_BUILD_RE = new RegExp(
 const PUBLISH_DELETE_APP_RE = new RegExp(String.raw`^/api/publish/apps/(${SLUG_SOURCE})$`);
 
 const APP_PAGE_RE = new RegExp(String.raw`^/(${SLUG_SOURCE})(?:/install)?/?$`);
+const APPLE_TOUCH_ICON_RE = /^\/apple-touch-icon(?:-\d+x\d+)?(?:-precomposed)?\.png$/;
+const STATIC_ICON_RE = /^\/(?:favicon\.(?:ico|png|svg)|icons\/[a-z0-9-]+\.png)$/;
+
+function renderWebManifest(siteTitle: string, isHead: boolean): Response {
+  const shortName = siteTitle.length > 16 ? 'OTA' : siteTitle;
+  const body = JSON.stringify(
+    {
+      id: '/',
+      name: siteTitle,
+      short_name: shortName,
+      description: 'Self-hosted over-the-air iOS app builds.',
+      lang: 'en',
+      start_url: '/',
+      scope: '/',
+      display: 'standalone',
+      background_color: '#f4f5f8',
+      theme_color: '#f4f5f8',
+      icons: [
+        { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any' },
+        { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any' },
+        { src: '/icons/icon-maskable-192.png', sizes: '192x192', type: 'image/png', purpose: 'maskable' },
+        { src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+      ],
+    },
+    null,
+    2,
+  );
+  return new Response(isHead ? null : body, {
+    headers: {
+      'Content-Type': 'application/manifest+json; charset=utf-8',
+      'Cache-Control': 'public, max-age=3600',
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
+}
+
+async function handlePublicAsset(
+  request: Request,
+  env: Env,
+  url: URL,
+  siteTitle: string,
+): Promise<Response | null> {
+  if (!['GET', 'HEAD'].includes(request.method)) return null;
+  const isHead = request.method === 'HEAD';
+
+  if (url.pathname === '/manifest.webmanifest') {
+    return renderWebManifest(siteTitle, isHead);
+  }
+
+  if (url.pathname === '/robots.txt') {
+    if (env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.ok) return assetRes;
+    }
+    return new Response(isHead ? null : 'User-agent: *\nDisallow: /\n', {
+      headers: {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'public, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  }
+
+  if (APPLE_TOUCH_ICON_RE.test(url.pathname)) {
+    if (env.ASSETS) {
+      const targetUrl = new URL('/apple-touch-icon.png', url);
+      const assetRes = await env.ASSETS.fetch(new Request(targetUrl, request));
+      if (assetRes.ok) return assetRes;
+    }
+    return new Response('Not found.', { status: 404 });
+  }
+
+  if (STATIC_ICON_RE.test(url.pathname)) {
+    if (env.ASSETS) {
+      const assetRes = await env.ASSETS.fetch(request);
+      if (assetRes.ok) return assetRes;
+    }
+    if (url.pathname === '/favicon.svg') {
+      return new Response(isHead ? null : FAVICON_SVG, {
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }
+    return new Response('Not found.', { status: 404 });
+  }
+
+  return null;
+}
 
 const MAX_ICON_BYTES = 2 * 1024 * 1024; // 2 MB
 const MAX_JSON_BYTES = 64 * 1024; // 64 KB
@@ -785,6 +877,12 @@ export default {
 
     if (url.pathname === '/health') {
       return jsonResponse({ ok: true });
+    }
+
+    // Public web manifest, robots.txt, and icon assets (always accessible before session gate)
+    const publicAsset = await handlePublicAsset(request, env, url, siteTitle);
+    if (publicAsset) {
+      return publicAsset;
     }
 
     // Signed iOS manifest, IPA, and icon downloads (fetched outside Safari without cookies)

@@ -60,6 +60,10 @@ Edit `wrangler.jsonc`:
   "routes": [
     { "pattern": "ota.example.com", "custom_domain": true }
   ],
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS"
+  },
   "r2_buckets": [
     { "binding": "APP_BUILDS", "bucket_name": "ota-app-builds" }
   ],

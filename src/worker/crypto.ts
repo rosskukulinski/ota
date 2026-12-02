@@ -1,5 +1,6 @@
 export interface Env {
   APP_BUILDS: R2Bucket;
+  ASSETS?: Fetcher;
   OTA_PUBLISH_TOKEN?: string;
   OTA_PASSWORD?: string;
   OTA_SIGNING_SECRET?: string;
