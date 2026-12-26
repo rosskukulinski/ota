@@ -867,9 +867,21 @@ async function handlePublishApi(
   }
 }
 
+// Hosts where `wrangler dev` serves plain HTTP; everything else is redirected to HTTPS.
+const LOCAL_DEV_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+
+    // A Custom Domain also answers plain HTTP unless the zone forces HTTPS. Redirect, so the
+    // web password, session cookie and publish token never travel unencrypted. Local
+    // `wrangler dev` stays on HTTP.
+    if (url.protocol === 'http:' && !LOCAL_DEV_HOSTS.has(url.hostname)) {
+      url.protocol = 'https:';
+      return Response.redirect(url.toString(), 308);
+    }
+
     const origin = (env.PUBLIC_ORIGIN?.trim() || url.origin).replace(/\/+$/, '');
     const siteTitle = env.SITE_TITLE?.trim() || 'OTA Builds';
     const secureCookie = origin.startsWith('https://');

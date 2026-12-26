@@ -175,6 +175,26 @@ test('multi-app publish, login, security headers, manifest HEAD, and Range/206/4
   );
   assert.equal(crossOriginLogout.status, 403);
 
+  // Safari sends `Origin: null` on same-origin form POSTs from a `no-referrer` page; Fetch
+  // Metadata decides whether that is really this origin.
+  const nullOriginLogin = (secFetchSite?: string) =>
+    worker.fetch(
+      new Request('https://ota.example.com/login', {
+        method: 'POST',
+        headers: {
+          Origin: 'null',
+          'Content-Type': 'application/x-www-form-urlencoded',
+          ...(secFetchSite ? { 'Sec-Fetch-Site': secFetchSite } : {}),
+        },
+        body: new URLSearchParams({ password: 'secret-web-password', next: '/sample_app' }).toString(),
+      }),
+      env,
+    );
+  assert.equal((await nullOriginLogin('same-origin')).status, 303);
+  assert.equal((await nullOriginLogin('same-site')).status, 403);
+  assert.equal((await nullOriginLogin('cross-site')).status, 403);
+  assert.equal((await nullOriginLogin()).status, 403);
+
   // Valid login redirects safely to /sample_app
   const loginRes = await worker.fetch(
     new Request('https://ota.example.com/login', {
@@ -258,6 +278,28 @@ test('sanitizeNextPath blocks open redirect payloads and login loops', () => {
   assert.equal(sanitizeNextPath('/login'), '/');
   assert.equal(sanitizeNextPath('/logout'), '/');
   assert.equal(sanitizeNextPath('https://evil.com'), '/');
+});
+
+test('plain HTTP is redirected to HTTPS except for local wrangler dev', async () => {
+  const { env } = createTestEnv({ OTA_PASSWORD: 'secret-web-password' });
+
+  const page = await worker.fetch(new Request('http://ota.example.com/sample_app?x=1'), env);
+  assert.equal(page.status, 308);
+  assert.equal(page.headers.get('Location'), 'https://ota.example.com/sample_app?x=1');
+
+  const login = await worker.fetch(
+    new Request('http://ota.example.com/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: 'password=secret-web-password',
+    }),
+    env,
+  );
+  assert.equal(login.status, 308);
+  assert.equal(login.headers.get('Set-Cookie'), null);
+
+  const local = await worker.fetch(new Request('http://localhost:8787/health'), env);
+  assert.equal(local.status, 200);
 });
 
 test('finalized builds are immutable across upload, icon, complete, and abort endpoints', async () => {

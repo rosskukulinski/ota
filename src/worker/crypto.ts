@@ -156,6 +156,11 @@ export function isSameOriginPost(request: Request, expectedOrigin: string): bool
   const secFetchSite = request.headers.get('Sec-Fetch-Site');
   if (secFetchSite === 'cross-site') return false;
   const reqOrigin = request.headers.get('Origin');
+  // Pages are served with `Referrer-Policy: no-referrer`, and under that policy the Fetch
+  // standard has browsers send `Origin: null` on same-origin form POSTs. Safari does, so a
+  // plain "Origin must match" check locks every iPhone and iPad out of the login form. Accept
+  // `null` only when Fetch Metadata confirms the request came from this exact origin.
+  if (reqOrigin === 'null') return secFetchSite === 'same-origin';
   if (reqOrigin && reqOrigin !== expectedOrigin) return false;
   return true;
 }
